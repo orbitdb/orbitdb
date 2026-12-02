@@ -1,4 +1,4 @@
-import { deepStrictEqual, strictEqual } from 'assert'
+import { deepStrictEqual, strictEqual, ok } from 'assert'
 import { rimraf } from 'rimraf'
 import { copy } from 'fs-extra'
 import { KeyStore, Identities } from '../../src/index.js'
@@ -93,6 +93,32 @@ describe('Events Database', function () {
     const all = await db.all()
 
     deepStrictEqual(all.map(e => e.value), events)
+  })
+
+  it('returns all events in about the time of one iteration', async () => {
+    // Replace the log reads with a fast stub, so that the test times all() alone
+    const count = 200000
+    db.log.iterator = async function * () {
+      for (let i = count - 1; i >= 0; i--) {
+        yield { hash: 'hash' + i, payload: { op: 'ADD', key: null, value: i } }
+      }
+    }
+
+    let start = performance.now()
+    const iterated = []
+    for await (const event of db.iterator()) {
+      iterated.push(event)
+    }
+    const iteratorTime = performance.now() - start
+
+    start = performance.now()
+    const all = await db.all()
+    const allTime = performance.now() - start
+
+    strictEqual(all.length, count)
+    deepStrictEqual(all[0], iterated[count - 1])
+    deepStrictEqual(all[count - 1], iterated[0])
+    ok(allTime < iteratorTime * 4 + 100, `all() took ${Math.round(allTime)} ms, iterator() took ${Math.round(iteratorTime)} ms`)
   })
 
   describe('Iterator Options', () => {

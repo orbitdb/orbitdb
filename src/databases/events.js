@@ -81,9 +81,9 @@ const Events = () => async ({ ipfs, identity, address, name, access, directory, 
   const all = async () => {
     const values = []
     for await (const entry of iterator()) {
-      values.unshift(entry)
+      values.push(entry)
     }
-    return values
+    return values.reverse()
   }
 
   return {

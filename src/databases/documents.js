@@ -140,9 +140,9 @@ const Documents = ({ indexBy } = DefaultOptions) => async ({ ipfs, identity, add
   const all = async () => {
     const values = []
     for await (const entry of iterator()) {
-      values.unshift(entry)
+      values.push(entry)
     }
-    return values
+    return values.reverse()
   }
 
   return {

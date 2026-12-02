@@ -1,4 +1,4 @@
-import { deepStrictEqual, strictEqual, notStrictEqual } from 'assert'
+import { deepStrictEqual, strictEqual, notStrictEqual, ok } from 'assert'
 import { rimraf } from 'rimraf'
 import { copy } from 'fs-extra'
 import { KeyStore, Identities } from '../../src/index.js'
@@ -161,6 +161,32 @@ describe('Documents Database', function () {
       }
 
       strictEqual(err.message, `No document with key '${key}' in the database`)
+    })
+
+    it('returns all documents in about the time of one iteration', async () => {
+      // Replace the log reads with a fast stub, so that the test times all() alone
+      const count = 200000
+      db.log.iterator = async function * () {
+        for (let i = count - 1; i >= 0; i--) {
+          yield { hash: 'hash' + i, payload: { op: 'PUT', key: 'doc' + i, value: { _id: 'doc' + i } } }
+        }
+      }
+
+      let start = performance.now()
+      const iterated = []
+      for await (const doc of db.iterator()) {
+        iterated.push(doc)
+      }
+      const iteratorTime = performance.now() - start
+
+      start = performance.now()
+      const all = await db.all()
+      const allTime = performance.now() - start
+
+      strictEqual(all.length, count)
+      deepStrictEqual(all[0], iterated[count - 1])
+      deepStrictEqual(all[count - 1], iterated[0])
+      ok(allTime < iteratorTime * 4 + 100, `all() took ${Math.round(allTime)} ms, iterator() took ${Math.round(iteratorTime)} ms`)
     })
 
     it('queries for a document', async () => {
