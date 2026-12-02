@@ -119,10 +119,18 @@ const KeyValueIndexed = () => async ({ ipfs, identity, address, name, access, di
   // Set up the index
   const index = await Index({ directory })()
 
+  // Update the index first, then call the given onUpdate
+  const update = async (log, entry) => {
+    await index.update(log, entry)
+    if (onUpdate) {
+      await onUpdate(log, entry)
+    }
+  }
+
   // Set up the underlying KeyValue database
   let keyValueStore
   try {
-    keyValueStore = await KeyValue()({ ipfs, identity, address, name, access, directory, meta, headsStorage, entryStorage, indexStorage, referencesCount, syncAutomatically, onUpdate: index.update, encryption })
+    keyValueStore = await KeyValue()({ ipfs, identity, address, name, access, directory, meta, headsStorage, entryStorage, indexStorage, referencesCount, syncAutomatically, onUpdate: update, encryption })
   } catch (e) {
     // Close the index so a failed open releases its lock
     try {
