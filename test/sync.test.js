@@ -663,7 +663,7 @@ describe('Sync protocol', function () {
     let sync1, sync2
     let log1, log2
 
-    const timeoutTime = 0 // 0 milliseconds
+    const timeoutTime = 100 // 100 milliseconds
 
     before(async () => {
       [ipfs1, ipfs2] = await Promise.all([createHelia(), createHelia()])
@@ -700,6 +700,17 @@ describe('Sync protocol', function () {
 
       const onError = (error) => {
         err ??= error
+      }
+
+      // Stall each dial until the timeout aborts it, then dial with the
+      // aborted signal. Over the open connection, a dial can finish in about
+      // 1 ms, before even a 0 ms timeout fires.
+      for (const libp2p of [ipfs1.libp2p, ipfs2.libp2p]) {
+        const dialProtocol = libp2p.dialProtocol.bind(libp2p)
+        libp2p.dialProtocol = async (peerId, protocols, options) => {
+          await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }))
+          return dialProtocol(peerId, protocols, options)
+        }
       }
 
       sync1 = await Sync({ ipfs: ipfs1, log: log1, timeout: timeoutTime })
