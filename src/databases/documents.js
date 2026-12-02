@@ -70,7 +70,7 @@ const Documents = ({ indexBy } = DefaultOptions) => async ({ ipfs, identity, add
    */
   const get = async (key) => {
     for await (const doc of iterator()) {
-      if (key === doc.key) {
+      if (String(key) === String(doc.key)) {
         return doc
       }
     }
