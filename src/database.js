@@ -97,20 +97,28 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
   meta = meta || {}
   referencesCount = Number(referencesCount) > -1 ? referencesCount : defaultReferencesCount
 
-  entryStorage = entryStorage || await ComposedStorage(
+  // Storages created here rather than passed in. Only these are closed if
+  // the database fails to open, since the caller may share or reuse theirs.
+  const createdStorages = []
+  const created = (storage) => {
+    createdStorages.push(storage)
+    return storage
+  }
+
+  entryStorage = entryStorage || created(await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await IPFSBlockStorage({ ipfs, pin: true })
-  )
+  ))
 
-  headsStorage = headsStorage || await ComposedStorage(
+  headsStorage = headsStorage || created(await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await LevelStorage({ path: pathJoin(directory, '/log/_heads/') })
-  )
+  ))
 
-  indexStorage = indexStorage || await ComposedStorage(
+  indexStorage = indexStorage || created(await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await LevelStorage({ path: pathJoin(directory, '/log/_index/') })
-  )
+  ))
 
   encryption = encryption || {}
 
@@ -197,14 +205,15 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
   try {
     sync = await Sync({ ipfs, log, events, onSynced: applyOperation, start: syncAutomatically })
   } catch (e) {
-    // Close the log's storages so a failed open doesn't leave them (and
-    // their locks) open. The access controller is not closed here: it may
-    // be shared (OrbitDBAccessController's database is cached by OrbitDB).
-    // A failure while closing must not hide the original error.
-    try {
-      await log.close()
-    } catch (closeError) {
-      console.error(closeError)
+    // Close the storages created above so a failed open doesn't leave them
+    // (and their locks) open. The access controller is not closed here: it
+    // may be shared (OrbitDBAccessController's database is cached by
+    // OrbitDB). A failure while closing must not hide the original error.
+    const results = await Promise.allSettled(createdStorages.map((storage) => storage.close()))
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.error(result.reason)
+      }
     }
     throw e
   }

@@ -2,7 +2,7 @@ import { strictEqual, notStrictEqual } from 'assert'
 import { rimraf } from 'rimraf'
 import fs from 'fs'
 import path from 'path'
-import { createOrbitDB, isIdentity, KeyValueIndexed } from '../src/index.js'
+import { createOrbitDB, isIdentity, KeyValueIndexed, IPFSBlockStorage } from '../src/index.js'
 import connectPeers from './utils/connect-nodes.js'
 import createHelia from './utils/create-helia.js'
 import { createHeliaLight } from 'helia'
@@ -358,6 +358,23 @@ describe('OrbitDB', function () {
         const db = await orbitdb.open('retried-kv', { Database: KeyValueIndexed(), sync: false })
         await db.put('key', 'value')
         strictEqual(await db.get('key'), 'value')
+        await db.close()
+      })
+
+      it('keeps storages passed to open() usable after it failed to open with sync', async () => {
+        const entryStorage = await IPFSBlockStorage({ ipfs, pin: true })
+        let err
+        try {
+          await orbitdb.open('caller-storage', { entryStorage })
+        } catch (e) {
+          err = e
+        }
+        notStrictEqual(err, undefined)
+        strictEqual(err.message, pubsubError)
+
+        const db = await orbitdb.open('caller-storage', { entryStorage, sync: false })
+        await db.add('hello')
+        strictEqual((await db.all())[0].value, 'hello')
         await db.close()
       })
 
