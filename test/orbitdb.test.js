@@ -401,6 +401,43 @@ describe('OrbitDB', function () {
       strictEqual(err.message, 'Syncing databases needs a started IPFS instance. Start it with await ipfs.start(), or open the database with { sync: false }.')
     })
 
+    it('leaves the other database syncing when a second OrbitDB on the same IPFS instance opens it', async () => {
+      const directory1 = './orbitdb-shared-ipfs-1'
+      const directory2 = './orbitdb-shared-ipfs-2'
+      const ipfs = await createHelia()
+      const pubsub = ipfs.libp2p.services.pubsub
+      let orbitdbA, orbitdbB, err
+      try {
+        orbitdbA = await createOrbitDB({ ipfs, directory: directory1 })
+        orbitdbB = await createOrbitDB({ ipfs, directory: directory2 })
+        const db = await orbitdbA.open('shared')
+        const messageListeners = pubsub.listenerCount('message')
+        const subscriptionListeners = pubsub.listenerCount('subscription-change')
+
+        try {
+          await orbitdbB.open(db.address)
+        } catch (e) {
+          err = e
+        }
+
+        notStrictEqual(err, undefined)
+        strictEqual(err.name, 'DuplicateProtocolHandlerError')
+        strictEqual(pubsub.listenerCount('message'), messageListeners)
+        strictEqual(pubsub.listenerCount('subscription-change'), subscriptionListeners)
+        strictEqual(pubsub.getTopics().includes(db.address), true)
+      } finally {
+        if (orbitdbA) {
+          await orbitdbA.stop()
+        }
+        if (orbitdbB) {
+          await orbitdbB.stop()
+        }
+        await ipfs.stop()
+        await rimraf(directory1)
+        await rimraf(directory2)
+      }
+    })
+
     it('rethrows other errors from reading the libp2p node unchanged', async () => {
       const error = new TypeError('broken getter')
       const ipfs = { get libp2p () { throw error } }
