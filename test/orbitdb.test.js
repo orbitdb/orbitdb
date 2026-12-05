@@ -311,7 +311,7 @@ describe('OrbitDB', function () {
         await rimraf(directory)
       })
 
-      const pubsubError = 'Syncing databases needs a libp2p pubsub service. Add pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }) and identify: identify() to the libp2p services, or open the database with { sync: false }.'
+      const pubsubError = 'Syncing databases needs a libp2p pubsub service. Pass services: { ...libp2pDefaults().services, pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }) } in the libp2p options, or open the database with { sync: false }.'
 
       it('opens a database that does not sync', async () => {
         const db = await orbitdb.open('local-only', { sync: false })
