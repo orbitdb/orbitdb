@@ -5,6 +5,7 @@ import path from 'path'
 import { createOrbitDB, isIdentity, KeyValueIndexed, IPFSBlockStorage } from '../src/index.js'
 import connectPeers from './utils/connect-nodes.js'
 import createHelia from './utils/create-helia.js'
+import pathJoin from '../src/utils/path-join.js'
 import { createHeliaLight } from 'helia'
 import { withLibp2pLight } from '@helia/libp2p'
 import { identify } from '@libp2p/identify'
@@ -442,6 +443,7 @@ describe('OrbitDB', function () {
         strictEqual(pubsub.listenerCount('message'), messageListeners)
         strictEqual(pubsub.listenerCount('subscription-change'), subscriptionListeners)
         strictEqual(pubsub.getTopics().includes(db.address), true)
+        strictEqual(ipfs.libp2p.getProtocols().includes(pathJoin('/orbitdb/heads/', db.address)), true)
       } finally {
         if (orbitdbA) {
           await orbitdbA.stop()
