@@ -457,6 +457,43 @@ describe('OrbitDB', function () {
       }
     })
 
+    it('removes its listeners and heads handler when subscribing fails', async () => {
+      const directory = './orbitdb-subscribe-fails'
+      const ipfs = await createHelia()
+      const pubsub = ipfs.libp2p.services.pubsub
+      const error = new Error('subscribe failed')
+      let orbitdb, err
+      try {
+        orbitdb = await createOrbitDB({ ipfs, directory })
+        const messageListeners = pubsub.listenerCount('message')
+        const subscriptionListeners = pubsub.listenerCount('subscription-change')
+        const protocols = ipfs.libp2p.getProtocols()
+
+        pubsub.subscribe = () => { throw error }
+        try {
+          await orbitdb.open('subscribe-fails')
+        } catch (e) {
+          err = e
+        } finally {
+          delete pubsub.subscribe
+        }
+
+        strictEqual(err, error)
+        strictEqual(pubsub.listenerCount('message'), messageListeners)
+        strictEqual(pubsub.listenerCount('subscription-change'), subscriptionListeners)
+        strictEqual(ipfs.libp2p.getProtocols().length, protocols.length)
+
+        const db = await orbitdb.open('subscribe-fails')
+        strictEqual(pubsub.getTopics().includes(db.address), true)
+      } finally {
+        if (orbitdb) {
+          await orbitdb.stop()
+        }
+        await ipfs.stop()
+        await rimraf(directory)
+      }
+    })
+
     it('rethrows other errors from reading the libp2p node unchanged', async () => {
       const error = new TypeError('broken getter')
       const ipfs = { get libp2p () { throw error } }
