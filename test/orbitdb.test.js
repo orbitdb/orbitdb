@@ -311,7 +311,7 @@ describe('OrbitDB', function () {
         await rimraf(directory)
       })
 
-      const pubsubError = 'Syncing databases needs a libp2p pubsub service. Pass services: { ...libp2pDefaults().services, pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }) } in the libp2p options, or open the database with { sync: false }.'
+      const pubsubError = 'Syncing databases needs a libp2p pubsub service. Pass services: { ...libp2pDefaults().services, pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }) } in the libp2p options (libp2pDefaults comes from @helia/libp2p, or helia in Helia 6), or open the database with { sync: false }.'
 
       it('opens a database that does not sync', async () => {
         const db = await orbitdb.open('local-only', { sync: false })
