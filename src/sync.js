@@ -64,6 +64,8 @@ const DefaultTimeout = 30000 // 30 seconds
  * @param {Boolean} [params.start] True if sync should start automatically,
  * false otherwise. Defaults to true.
  * @return {module:Sync~Sync} sync An instance of the Sync Protocol.
+ * @throws "Syncing databases needs a libp2p pubsub service. ..." if start is not false and libp2p has no pubsub service.
+ * @throws "Syncing databases needs a started IPFS instance. ..." if start is not false and libp2p is not running.
  * @memberof module:Sync
  * @instance
  */
@@ -287,15 +289,33 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
    * @function start
    * @memberof module:Sync~Sync
    * @instance
+   * @throws "Syncing databases needs a libp2p pubsub service. ..." if libp2p has no pubsub service.
+   * @throws "Syncing databases needs a started IPFS instance. ..." if libp2p is not running.
    */
   const startSync = async () => {
     if (!started) {
-      pubsub.addEventListener('subscription-change', handlePeerSubscribed)
-      pubsub.addEventListener('message', handleUpdateMessage)
-      // Subscribe to the pubsub channel for this database through which updates are sent
-      await pubsub.subscribe(address)
-      // Exchange head entries with peers when connected
+      if (pubsub == null) {
+        throw new Error('Syncing databases needs a libp2p pubsub service. Pass services: { ...libp2pDefaults().services, pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }) } in the libp2p options (libp2pDefaults comes from @helia/libp2p, or helia in Helia 6), or open the database with { sync: false }.')
+      }
+      if (libp2p.status !== 'started') {
+        throw new Error('Syncing databases needs a started IPFS instance. Start it with await ipfs.start(), or open the database with { sync: false }.')
+      }
+      // Exchange head entries with peers when connected. This runs first
+      // because it throws if another Sync on this libp2p node already
+      // handles the protocol, and nothing has been set up yet to undo.
       await libp2p.handle(headsSyncAddress, handleReceiveHeads, { runOnLimitedConnection: true })
+      try {
+        pubsub.addEventListener('subscription-change', handlePeerSubscribed)
+        pubsub.addEventListener('message', handleUpdateMessage)
+        // Subscribe to the pubsub channel for this database through which updates are sent
+        await pubsub.subscribe(address)
+      } catch (e) {
+        // Don't leave listeners on a log the caller is about to close
+        pubsub.removeEventListener('subscription-change', handlePeerSubscribed)
+        pubsub.removeEventListener('message', handleUpdateMessage)
+        await libp2p.unhandle(headsSyncAddress)
+        throw e
+      }
       // Remove disconnected peers from `peers`, as otherwise they will not resync heads on reconnection
       libp2p.addEventListener('peer:disconnect', handlePeerDisconnected)
       started = true
