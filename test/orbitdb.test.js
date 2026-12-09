@@ -494,6 +494,34 @@ describe('OrbitDB', function () {
       }
     })
 
+    it('rethrows the subscribe error when removing the heads handler also fails', async () => {
+      const directory = './orbitdb-unhandle-fails'
+      const ipfs = await createHelia()
+      const pubsub = ipfs.libp2p.services.pubsub
+      const error = new Error('subscribe failed')
+      let orbitdb, err
+      try {
+        orbitdb = await createOrbitDB({ ipfs, directory })
+        pubsub.subscribe = () => { throw error }
+        ipfs.libp2p.unhandle = async () => { throw new Error('unhandle failed') }
+        try {
+          await orbitdb.open('unhandle-fails')
+        } catch (e) {
+          err = e
+        } finally {
+          delete pubsub.subscribe
+          delete ipfs.libp2p.unhandle
+        }
+        strictEqual(err, error)
+      } finally {
+        if (orbitdb) {
+          await orbitdb.stop()
+        }
+        await ipfs.stop()
+        await rimraf(directory)
+      }
+    })
+
     it('rethrows other errors from reading the libp2p node unchanged', async () => {
       const error = new TypeError('broken getter')
       const ipfs = { get libp2p () { throw error } }

@@ -312,7 +312,12 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
         // Don't leave listeners on a log the caller is about to close
         pubsub.removeEventListener('subscription-change', handlePeerSubscribed)
         pubsub.removeEventListener('message', handleUpdateMessage)
-        await libp2p.unhandle(headsSyncAddress)
+        try {
+          await libp2p.unhandle(headsSyncAddress)
+        } catch (unhandleError) {
+          // Report the original error, not this one
+          console.error(unhandleError)
+        }
         throw e
       }
       // Remove disconnected peers from `peers`, as otherwise they will not resync heads on reconnection
