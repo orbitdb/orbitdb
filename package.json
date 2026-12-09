@@ -21,8 +21,6 @@
     "@ipld/dag-cbor": "^9.2.5",
     "@libp2p/crypto": "^5.2.0",
     "any-signal": "^4.2.0",
-    "it-drain": "^3.0.12",
-    "it-pipe": "^3.0.1",
     "level": "^10.0.0",
     "lru": "^3.1.0",
     "multiformats": "^13.4.2",
