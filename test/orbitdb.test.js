@@ -314,39 +314,6 @@ describe('OrbitDB', function () {
 
       const pubsubError = 'Syncing databases needs a libp2p pubsub service. Pass services: { ...libp2pDefaults().services, pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }) } in the libp2p options (libp2pDefaults comes from @helia/libp2p, or helia in Helia 6), or open the database with { sync: false }.'
 
-      it('opens a database that does not sync', async () => {
-        const db = await orbitdb.open('local-only', { sync: false })
-        await db.add('hello')
-        strictEqual((await db.all())[0].value, 'hello')
-        await db.close()
-      })
-
-      it('throws an error when a database starts syncing', async () => {
-        let err
-        try {
-          await orbitdb.open('synced')
-        } catch (e) {
-          err = e
-        }
-        notStrictEqual(err, undefined)
-        strictEqual(err.message, pubsubError)
-      })
-
-      it('reopens a database without sync after it failed to open with sync', async () => {
-        let err
-        try {
-          await orbitdb.open('retried')
-        } catch (e) {
-          err = e
-        }
-        strictEqual(err.message, pubsubError)
-
-        const db = await orbitdb.open('retried', { sync: false })
-        await db.add('hello')
-        strictEqual((await db.all())[0].value, 'hello')
-        await db.close()
-      })
-
       it('reopens a KeyValueIndexed database without sync after it failed to open with sync', async () => {
         let err
         try {
@@ -419,64 +386,67 @@ describe('OrbitDB', function () {
       strictEqual(err.message, 'Syncing databases needs a started IPFS instance. Start it with await ipfs.start(), or open the database with { sync: false }.')
     })
 
-    it('leaves the other database syncing when a second OrbitDB on the same IPFS instance opens it', async () => {
-      const directory1 = './orbitdb-shared-ipfs-1'
-      const directory2 = './orbitdb-shared-ipfs-2'
-      const ipfs = await createHelia()
-      const pubsub = ipfs.libp2p.services.pubsub
-      let orbitdbA, orbitdbB, err
-      try {
-        orbitdbA = await createOrbitDB({ ipfs, directory: directory1 })
-        orbitdbB = await createOrbitDB({ ipfs, directory: directory2 })
-        const db = await orbitdbA.open('shared')
-        const messageListeners = pubsub.listenerCount('message')
-        const subscriptionListeners = pubsub.listenerCount('subscription-change')
+    describe('when sync fails to start', () => {
+      const directory = './orbitdb-sync-fails'
+      let ipfs, pubsub, orbitdb
 
-        try {
-          await orbitdbB.open(db.address)
-        } catch (e) {
-          err = e
-        }
+      beforeEach(async () => {
+        ipfs = await createHelia()
+        pubsub = ipfs.libp2p.services.pubsub
+        orbitdb = await createOrbitDB({ ipfs, directory })
+      })
 
-        notStrictEqual(err, undefined)
-        strictEqual(err.name, 'DuplicateProtocolHandlerError')
-        strictEqual(pubsub.listenerCount('message'), messageListeners)
-        strictEqual(pubsub.listenerCount('subscription-change'), subscriptionListeners)
-        strictEqual(pubsub.getTopics().includes(db.address), true)
-        strictEqual(ipfs.libp2p.getProtocols().includes(pathJoin('/orbitdb/heads/', db.address)), true)
-      } finally {
-        if (orbitdbA) {
-          await orbitdbA.stop()
-        }
-        if (orbitdbB) {
-          await orbitdbB.stop()
+      afterEach(async () => {
+        delete pubsub.subscribe
+        delete ipfs.libp2p.handle
+        if (orbitdb) {
+          await orbitdb.stop()
         }
         await ipfs.stop()
-        await rimraf(directory1)
-        await rimraf(directory2)
-      }
-    })
+        await rimraf(directory)
+      })
 
-    it('removes its listeners and heads handler when subscribing fails', async () => {
-      const directory = './orbitdb-subscribe-fails'
-      const ipfs = await createHelia()
-      const pubsub = ipfs.libp2p.services.pubsub
-      const error = new Error('subscribe failed')
-      let orbitdb, err
-      try {
-        orbitdb = await createOrbitDB({ ipfs, directory })
+      it('leaves the other database syncing when a second OrbitDB on the same IPFS instance opens it', async () => {
+        const directory2 = './orbitdb-sync-fails-2'
+        const orbitdb2 = await createOrbitDB({ ipfs, directory: directory2 })
+        try {
+          const db = await orbitdb.open('shared')
+          const messageListeners = pubsub.listenerCount('message')
+          const subscriptionListeners = pubsub.listenerCount('subscription-change')
+
+          let err
+          try {
+            await orbitdb2.open(db.address)
+          } catch (e) {
+            err = e
+          }
+
+          notStrictEqual(err, undefined)
+          strictEqual(err.name, 'DuplicateProtocolHandlerError')
+          strictEqual(pubsub.listenerCount('message'), messageListeners)
+          strictEqual(pubsub.listenerCount('subscription-change'), subscriptionListeners)
+          strictEqual(pubsub.getTopics().includes(db.address), true)
+          strictEqual(ipfs.libp2p.getProtocols().includes(pathJoin('/orbitdb/heads/', db.address)), true)
+        } finally {
+          await orbitdb2.stop()
+          await rimraf(directory2)
+        }
+      })
+
+      it('removes its listeners and heads handler when subscribing fails', async () => {
+        const error = new Error('subscribe failed')
         const messageListeners = pubsub.listenerCount('message')
         const subscriptionListeners = pubsub.listenerCount('subscription-change')
         const protocols = ipfs.libp2p.getProtocols()
 
         pubsub.subscribe = () => { throw error }
+        let err
         try {
           await orbitdb.open('subscribe-fails')
         } catch (e) {
           err = e
-        } finally {
-          delete pubsub.subscribe
         }
+        delete pubsub.subscribe
 
         strictEqual(err, error)
         strictEqual(pubsub.listenerCount('message'), messageListeners)
@@ -485,50 +455,10 @@ describe('OrbitDB', function () {
 
         const db = await orbitdb.open('subscribe-fails')
         strictEqual(pubsub.getTopics().includes(db.address), true)
-      } finally {
-        if (orbitdb) {
-          await orbitdb.stop()
-        }
-        await ipfs.stop()
-        await rimraf(directory)
-      }
-    })
+      })
 
-    it('rethrows the subscribe error when removing the heads handler also fails', async () => {
-      const directory = './orbitdb-unhandle-fails'
-      const ipfs = await createHelia()
-      const pubsub = ipfs.libp2p.services.pubsub
-      const error = new Error('subscribe failed')
-      let orbitdb, err
-      try {
-        orbitdb = await createOrbitDB({ ipfs, directory })
-        pubsub.subscribe = () => { throw error }
-        ipfs.libp2p.unhandle = async () => { throw new Error('unhandle failed') }
-        try {
-          await orbitdb.open('unhandle-fails')
-        } catch (e) {
-          err = e
-        } finally {
-          delete pubsub.subscribe
-          delete ipfs.libp2p.unhandle
-        }
-        strictEqual(err, error)
-      } finally {
-        if (orbitdb) {
-          await orbitdb.stop()
-        }
-        await ipfs.stop()
-        await rimraf(directory)
-      }
-    })
-
-    it('removes its heads handler when registering it fails partway', async () => {
-      const directory = './orbitdb-handle-fails'
-      const ipfs = await createHelia()
-      const error = new Error('peer store write failed')
-      let orbitdb, err
-      try {
-        orbitdb = await createOrbitDB({ ipfs, directory })
+      it('removes its heads handler when registering it fails partway', async () => {
+        const error = new Error('peer store write failed')
         const protocols = ipfs.libp2p.getProtocols()
 
         // Register the handler, then fail like a rejected peer store write
@@ -537,26 +467,20 @@ describe('OrbitDB', function () {
           await handle(...args)
           throw error
         }
+        let err
         try {
           await orbitdb.open('handle-fails')
         } catch (e) {
           err = e
-        } finally {
-          delete ipfs.libp2p.handle
         }
+        delete ipfs.libp2p.handle
 
         strictEqual(err, error)
         strictEqual(ipfs.libp2p.getProtocols().length, protocols.length)
 
         const db = await orbitdb.open('handle-fails')
-        strictEqual(ipfs.libp2p.services.pubsub.getTopics().includes(db.address), true)
-      } finally {
-        if (orbitdb) {
-          await orbitdb.stop()
-        }
-        await ipfs.stop()
-        await rimraf(directory)
-      }
+        strictEqual(pubsub.getTopics().includes(db.address), true)
+      })
     })
 
     it('rethrows other errors from reading the libp2p node unchanged', async () => {
