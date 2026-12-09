@@ -497,7 +497,7 @@ describe('OrbitDB', function () {
 
     it('doesn\'t create the data directory when an error occurs', async () => {
       // A bit hacky but 🤷‍♂️
-      if (isBrowser) {
+      if (isBrowser()) {
         return
       }
 
