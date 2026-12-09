@@ -89,7 +89,7 @@ const IPFSBlockStorage = async ({ ipfs, pin, timeout } = {}) => {
   const persist = async (hash, signal) => {
     const cid = CID.parse(hash, base58btc)
     if (pin && !(await ipfs.pins.isPinned(cid, { signal }))) {
-      for await (const _ of ipfs.pins.add(cid, { signal })) {}
+      for await (const _ of ipfs.pins.add(cid, { signal })) {} // eslint-disable-line no-unused-vars, no-empty
     }
   }
 
