@@ -97,28 +97,23 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
   meta = meta || {}
   referencesCount = Number(referencesCount) > -1 ? referencesCount : defaultReferencesCount
 
-  // Storages created here rather than passed in. Only these are closed if
-  // the database fails to open, since the caller may share or reuse theirs.
-  const createdStorages = []
-  const created = (storage) => {
-    createdStorages.push(storage)
-    return storage
-  }
+  // Storages passed in by the caller, which a failed open must not close
+  const passedStorages = new Set([entryStorage, headsStorage, indexStorage])
 
-  entryStorage = entryStorage || created(await ComposedStorage(
+  entryStorage = entryStorage || await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await IPFSBlockStorage({ ipfs, pin: true })
-  ))
+  )
 
-  headsStorage = headsStorage || created(await ComposedStorage(
+  headsStorage = headsStorage || await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await LevelStorage({ path: pathJoin(directory, '/log/_heads/') })
-  ))
+  )
 
-  indexStorage = indexStorage || created(await ComposedStorage(
+  indexStorage = indexStorage || await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await LevelStorage({ path: pathJoin(directory, '/log/_index/') })
-  ))
+  )
 
   encryption = encryption || {}
 
@@ -205,11 +200,9 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
   try {
     sync = await Sync({ ipfs, log, events, onSynced: applyOperation, start: syncAutomatically })
   } catch (e) {
-    // Close the storages created above so a failed open doesn't leave them
-    // (and their locks) open. The access controller is not closed here: it
-    // may be shared (OrbitDBAccessController's database is cached by
-    // OrbitDB). A failure while closing must not hide the original error.
-    const results = await Promise.allSettled(createdStorages.map((storage) => storage.close()))
+    // Close our storages so a failed open releases their locks
+    const storages = [entryStorage, headsStorage, indexStorage].filter((storage) => !passedStorages.has(storage))
+    const results = await Promise.allSettled(storages.map((storage) => storage.close()))
     for (const result of results) {
       if (result.status === 'rejected') {
         console.error(result.reason)
