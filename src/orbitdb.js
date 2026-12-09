@@ -30,7 +30,7 @@ const DefaultAccessController = IPFSAccessController
  * @return {module:OrbitDB~OrbitDB} An instance of OrbitDB.
  * @throws "IPFS instance is a required argument." if no IPFS instance is provided.
  * @throws "Helia 7's createHelia() no longer starts the node. ..." if a Helia 7 instance has never been started.
- * @throws "Helia 7 no longer creates libp2p by default. ..." if the IPFS instance has no libp2p node.
+ * @throws "OrbitDB needs an IPFS instance with libp2p. ..." if the IPFS instance has no libp2p node.
  * @throws "Helia 7's createHeliaLight() does not include the dag-cbor codec. ..." if the IPFS instance cannot decode dag-cbor blocks.
  * @instance
  */
@@ -52,11 +52,11 @@ const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
     if (e?.name !== 'NotStartedError') {
       throw e
     }
-    throw new Error('Helia 7\'s createHelia() no longer starts the node. Start the Helia node with const ipfs = await createHelia({ ... }).start()', { cause: e })
+    throw new Error('Helia 7\'s createHelia() no longer starts the node. Start the Helia node with const ipfs = await createHelia({ ... }).start().', { cause: e })
   }
 
   if (libp2p == null) {
-    throw new Error('Helia 7 no longer creates libp2p by default. Pass libp2p options to createHelia().')
+    throw new Error('OrbitDB needs an IPFS instance with libp2p. Use createHelia(), or add libp2p to createHeliaLight() with withLibp2p().')
   }
 
   // createHeliaLight() doesn't include dag-cbor, which OrbitDB needs

@@ -257,7 +257,7 @@ describe('OrbitDB', function () {
         err = e
       }
       notStrictEqual(err, undefined)
-      strictEqual(err.message, 'Helia 7\'s createHelia() no longer starts the node. Start the Helia node with const ipfs = await createHelia({ ... }).start()')
+      strictEqual(err.message, 'Helia 7\'s createHelia() no longer starts the node. Start the Helia node with const ipfs = await createHelia({ ... }).start().')
       strictEqual(err.cause.name, 'NotStartedError')
     })
 
@@ -270,7 +270,7 @@ describe('OrbitDB', function () {
         err = e
       }
       notStrictEqual(err, undefined)
-      strictEqual(err.message, 'Helia 7 no longer creates libp2p by default. Pass libp2p options to createHelia().')
+      strictEqual(err.message, 'OrbitDB needs an IPFS instance with libp2p. Use createHelia(), or add libp2p to createHeliaLight() with withLibp2p().')
     })
 
     it('throws an error if IPFS instance has no dag-cbor codec', async () => {
