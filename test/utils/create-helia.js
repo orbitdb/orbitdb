@@ -72,7 +72,7 @@ export default async ({ directory } = {}) => {
   }
 
   // OrbitDB needs dag-cbor, which createHeliaLight() doesn't include.
-  // Copy the options: withLibp2pLight writes the node's private key onto them.
+  // Copy the options: withLibp2pLight stores the private key on them, so nodes would share a peer ID
   const helia = withBitswap(withLibp2pLight(createHeliaLight({ blockstore, codecs: [dagCbor] }), { ...options }))
 
   return helia.start()
