@@ -300,9 +300,9 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
       if (libp2p.status !== 'started') {
         throw new Error('Syncing databases needs a started IPFS instance. Start it with await ipfs.start(), or open the database with { sync: false }.')
       }
-      // Exchange heads with peers. Registered first: it throws if this node already syncs this database
-      await libp2p.handle(headsSyncAddress, handleReceiveHeads, { runOnLimitedConnection: true })
       try {
+        // Exchange heads with peers. Registered first: it throws if this node already syncs this database
+        await libp2p.handle(headsSyncAddress, handleReceiveHeads, { runOnLimitedConnection: true })
         pubsub.addEventListener('subscription-change', handlePeerSubscribed)
         pubsub.addEventListener('message', handleUpdateMessage)
         // Subscribe to the pubsub channel for this database through which updates are sent
@@ -311,7 +311,10 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
         // Undo the partial start
         pubsub.removeEventListener('subscription-change', handlePeerSubscribed)
         pubsub.removeEventListener('message', handleUpdateMessage)
-        await libp2p.unhandle(headsSyncAddress).catch(console.error)
+        // A duplicate handler belongs to another OrbitDB instance
+        if (e.name !== 'DuplicateProtocolHandlerError') {
+          await libp2p.unhandle(headsSyncAddress).catch(console.error)
+        }
         throw e
       }
       // Remove disconnected peers from `peers`, as otherwise they will not resync heads on reconnection

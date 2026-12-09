@@ -522,6 +522,43 @@ describe('OrbitDB', function () {
       }
     })
 
+    it('removes its heads handler when registering it fails partway', async () => {
+      const directory = './orbitdb-handle-fails'
+      const ipfs = await createHelia()
+      const error = new Error('peer store write failed')
+      let orbitdb, err
+      try {
+        orbitdb = await createOrbitDB({ ipfs, directory })
+        const protocols = ipfs.libp2p.getProtocols()
+
+        // Register the handler, then fail like a rejected peer store write
+        const handle = ipfs.libp2p.handle.bind(ipfs.libp2p)
+        ipfs.libp2p.handle = async (...args) => {
+          await handle(...args)
+          throw error
+        }
+        try {
+          await orbitdb.open('handle-fails')
+        } catch (e) {
+          err = e
+        } finally {
+          delete ipfs.libp2p.handle
+        }
+
+        strictEqual(err, error)
+        strictEqual(ipfs.libp2p.getProtocols().length, protocols.length)
+
+        const db = await orbitdb.open('handle-fails')
+        strictEqual(ipfs.libp2p.services.pubsub.getTopics().includes(db.address), true)
+      } finally {
+        if (orbitdb) {
+          await orbitdb.stop()
+        }
+        await ipfs.stop()
+        await rimraf(directory)
+      }
+    })
+
     it('rethrows other errors from reading the libp2p node unchanged', async () => {
       const error = new TypeError('broken getter')
       const ipfs = { get libp2p () { throw error } }
