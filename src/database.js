@@ -200,7 +200,7 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
   try {
     sync = await Sync({ ipfs, log, events, onSynced: applyOperation, start: syncAutomatically })
   } catch (e) {
-    // Close our storages so a failed open releases their locks
+    // Close the storages created here so a failed open releases their locks
     const storages = [entryStorage, headsStorage, indexStorage].filter((storage) => !passedStorages.has(storage))
     const results = await Promise.allSettled(storages.map((storage) => storage.close()))
     for (const result of results) {
