@@ -6,7 +6,6 @@
  */
 import { CID } from 'multiformats/cid'
 import { base58btc } from 'multiformats/bases/base58'
-import drain from 'it-drain'
 import { concat as uint8ArrayConcat } from 'uint8arrays/concat'
 import { anySignal } from 'any-signal'
 
@@ -90,7 +89,7 @@ const IPFSBlockStorage = async ({ ipfs, pin, timeout } = {}) => {
   const persist = async (hash, signal) => {
     const cid = CID.parse(hash, base58btc)
     if (pin && !(await ipfs.pins.isPinned(cid, { signal }))) {
-      await drain(ipfs.pins.add(cid, { signal }))
+      for await (const _ of ipfs.pins.add(cid, { signal })) {} // eslint-disable-line no-unused-vars, no-empty
     }
   }
 
