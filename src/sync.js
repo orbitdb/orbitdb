@@ -300,9 +300,8 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
       if (libp2p.status !== 'started') {
         throw new Error('Syncing databases needs a started IPFS instance. Start it with await ipfs.start(), or open the database with { sync: false }.')
       }
-      // Exchange head entries with peers when connected. This runs first
-      // because it throws if another Sync on this libp2p node already
-      // handles the protocol, and nothing has been set up yet to undo.
+      // Exchange head entries with peers when connected. Registered first,
+      // since it throws if another OrbitDB on this node syncs the same database.
       await libp2p.handle(headsSyncAddress, handleReceiveHeads, { runOnLimitedConnection: true })
       try {
         pubsub.addEventListener('subscription-change', handlePeerSubscribed)

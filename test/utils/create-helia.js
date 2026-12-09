@@ -71,15 +71,8 @@ export default async ({ directory } = {}) => {
     await blockstore.open()
   }
 
-  // Helia creates libp2p itself when the node starts, so pass the libp2p
-  // options rather than a libp2p instance. The light constructors keep test
-  // nodes isolated: Helia's default libp2p config (bootstrappers, discovery,
-  // extra services) is not added for keys these options omit, and Helia's
-  // HTTP routing and trustless gateway block broker are left out.
-  // dag-cbor is registered so OrbitDB's blocks can be pinned.
-  // The options are copied because withLibp2pLight writes privateKey,
-  // nodeInfo and datastore onto them; sharing the module-level object would
-  // give every node the same peer id.
+  // OrbitDB needs dag-cbor, which createHeliaLight() doesn't include.
+  // Copy the options: withLibp2pLight writes the node's private key onto them.
   const helia = withBitswap(withLibp2pLight(createHeliaLight({ blockstore, codecs: [dagCbor] }), { ...options }))
 
   return helia.start()

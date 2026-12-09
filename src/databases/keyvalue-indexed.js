@@ -121,8 +121,7 @@ const KeyValueIndexed = () => async ({ ipfs, identity, address, name, access, di
   try {
     keyValueStore = await KeyValue()({ ipfs, identity, address, name, access, directory, meta, headsStorage, entryStorage, indexStorage, referencesCount, syncAutomatically, onUpdate: index.update, encryption })
   } catch (e) {
-    // Close the index so a failed open doesn't leave it locked, without
-    // letting a close failure hide the original error
+    // Close the index so a failed open releases its lock
     try {
       await index.close()
     } catch (closeError) {

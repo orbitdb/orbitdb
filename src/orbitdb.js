@@ -48,8 +48,7 @@ const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
   try {
     libp2p = ipfs.libp2p
   } catch (e) {
-    // Helia 7's libp2p getter (added by @helia/libp2p) throws NotStartedError
-    // until the node is first started
+    // Helia 7 throws NotStartedError until the node is started
     if (e?.name !== 'NotStartedError') {
       throw e
     }
@@ -60,9 +59,7 @@ const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
     throw new Error('Helia 7 no longer creates libp2p by default. Pass libp2p options to createHelia().')
   }
 
-  // Helia 7's createHeliaLight() only registers the dag-pb and raw codecs,
-  // but OrbitDB stores and pins dag-cbor blocks. Without this check the first
-  // pin fails with an UnknownCodecError that Helia also leaves unhandled.
+  // createHeliaLight() doesn't include dag-cbor, which OrbitDB needs
   if (typeof ipfs.getCodec === 'function') {
     try {
       await ipfs.getCodec(dagCbor.code)
@@ -145,8 +142,8 @@ const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
    * @return {module:Database} A database instance.
    * @throws "Unsupported database type" if the type specified is not in the list
    * of known databaseTypes.
-   * @throws "Syncing databases needs a libp2p pubsub service. ..." if sync is not false (or the database uses OrbitDBAccessController) and libp2p has no pubsub service.
-   * @throws "Syncing databases needs a started IPFS instance. ..." if sync is not false (or the database uses OrbitDBAccessController) and libp2p is not running.
+   * @throws "Syncing databases needs a libp2p pubsub service. ..." if syncing and libp2p has no pubsub service.
+   * @throws "Syncing databases needs a started IPFS instance. ..." if syncing and libp2p is not running.
    * @memberof module:OrbitDB~OrbitDB
    * @instance
    * @async
