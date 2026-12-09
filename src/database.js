@@ -97,6 +97,9 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
   meta = meta || {}
   referencesCount = Number(referencesCount) > -1 ? referencesCount : defaultReferencesCount
 
+  // Storages passed in by the caller, which a failed open must not close
+  const passedStorages = new Set([entryStorage, headsStorage, indexStorage])
+
   entryStorage = entryStorage || await ComposedStorage(
     await LRUStorage({ size: defaultCacheSize }),
     await IPFSBlockStorage({ ipfs, pin: true })
@@ -193,7 +196,20 @@ const Database = async ({ ipfs, identity, address, name, access, directory, meta
     events.emit('drop')
   }
 
-  const sync = await Sync({ ipfs, log, events, onSynced: applyOperation, start: syncAutomatically })
+  let sync
+  try {
+    sync = await Sync({ ipfs, log, events, onSynced: applyOperation, start: syncAutomatically })
+  } catch (e) {
+    // Close the storages created here so a failed open releases their locks
+    const storages = [entryStorage, headsStorage, indexStorage].filter((storage) => !passedStorages.has(storage))
+    const results = await Promise.allSettled(storages.map((storage) => storage.close()))
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.error(result.reason)
+      }
+    }
+    throw e
+  }
 
   return {
     /**

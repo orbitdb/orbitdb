@@ -1,12 +1,13 @@
-import { createHelia } from 'helia'
-import { bitswap } from '@helia/block-brokers'
-import { createLibp2p } from 'libp2p'
+import { createHeliaLight } from 'helia'
+import { withBitswap } from '@helia/bitswap'
+import { withLibp2pLight } from '@helia/libp2p'
+import * as dagCbor from '@ipld/dag-cbor'
 import { MemoryBlockstore } from 'blockstore-core'
 import { identify } from '@libp2p/identify'
 import { webSockets } from '@libp2p/websockets'
 import { webRTC } from '@libp2p/webrtc'
-import { noise } from '@chainsafe/libp2p-noise'
-import { yamux } from '@chainsafe/libp2p-yamux'
+import { noise } from '@libp2p/noise'
+import { yamux } from '@libp2p/yamux'
 import { gossipsub } from '@libp2p/gossipsub'
 import { circuitRelayTransport } from '@libp2p/circuit-relay-v2'
 
@@ -64,19 +65,15 @@ export default async ({ directory } = {}) => {
 
   const options = isBrowser() ? Libp2pBrowserOptions : Libp2pOptions
 
-  const libp2p = await createLibp2p({ ...options })
-
   const blockstore = new Blockstore(dir)
 
   if (blockstore.open) {
     await blockstore.open()
   }
 
-  const heliaOptions = {
-    blockstore,
-    libp2p,
-    blockBrokers: [bitswap()]
-  }
+  // OrbitDB needs dag-cbor, which createHeliaLight() doesn't include.
+  // Copy the options: withLibp2pLight stores the private key on them, so nodes would share a peer ID
+  const helia = withBitswap(withLibp2pLight(createHeliaLight({ blockstore, codecs: [dagCbor] }), { ...options }))
 
-  return createHelia({ ...heliaOptions })
+  return helia.start()
 }

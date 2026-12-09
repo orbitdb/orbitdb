@@ -11,6 +11,7 @@ import { createId } from './utils/index.js'
 import pathJoin from './utils/path-join.js'
 import { getAccessController } from './access-controllers/index.js'
 import IPFSAccessController from './access-controllers/ipfs.js'
+import * as dagCbor from '@ipld/dag-cbor'
 
 const DefaultDatabaseType = 'events'
 
@@ -27,7 +28,10 @@ const DefaultAccessController = IPFSAccessController
  * @param {module:Identities} [params.identities] An Identities system instance.
  * @param {string} [params.directory] A location for storing OrbitDB data.
  * @return {module:OrbitDB~OrbitDB} An instance of OrbitDB.
- * @throws "IPFS instance is required argument" if no IPFS instance is provided.
+ * @throws "IPFS instance is a required argument." if no IPFS instance is provided.
+ * @throws "Helia 7's createHelia() no longer starts the node. ..." if a Helia 7 instance has never been started.
+ * @throws "OrbitDB needs an IPFS instance with libp2p. ..." if the IPFS instance has no libp2p node.
+ * @throws "Helia 7's createHeliaLight() does not include the dag-cbor codec. ..." if the IPFS instance cannot decode dag-cbor blocks.
  * @instance
  */
 const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
@@ -40,8 +44,35 @@ const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
     throw new Error('IPFS instance is a required argument.')
   }
 
+  let libp2p
+  try {
+    libp2p = ipfs.libp2p
+  } catch (e) {
+    // Helia 7 throws NotStartedError until the node is started
+    if (e?.name !== 'NotStartedError') {
+      throw e
+    }
+    throw new Error('Helia 7\'s createHelia() no longer starts the node. Start the Helia node with const ipfs = await createHelia({ ... }).start().', { cause: e })
+  }
+
+  if (libp2p == null) {
+    throw new Error('OrbitDB needs an IPFS instance with libp2p. Use createHelia(), or add libp2p to createHeliaLight() with withLibp2p().')
+  }
+
+  // createHeliaLight() doesn't include dag-cbor, which OrbitDB needs
+  if (typeof ipfs.getCodec === 'function') {
+    try {
+      await ipfs.getCodec(dagCbor.code)
+    } catch (e) {
+      if (e?.name !== 'UnknownCodecError') {
+        throw e
+      }
+      throw new Error('Helia 7\'s createHeliaLight() does not include the dag-cbor codec. Pass codecs: [dagCbor] to createHeliaLight().', { cause: e })
+    }
+  }
+
   id = id || await createId()
-  const peerId = ipfs.libp2p.peerId
+  const peerId = libp2p.peerId
   directory = directory || './orbitdb'
 
   let keystore
@@ -111,6 +142,8 @@ const OrbitDB = async ({ ipfs, id, identity, identities, directory } = {}) => {
    * @return {module:Database} A database instance.
    * @throws "Unsupported database type" if the type specified is not in the list
    * of known databaseTypes.
+   * @throws "Syncing databases needs a libp2p pubsub service. ..." if syncing and libp2p has no pubsub service.
+   * @throws "Syncing databases needs a started IPFS instance. ..." if syncing and libp2p is not running.
    * @memberof module:OrbitDB~OrbitDB
    * @instance
    * @async
