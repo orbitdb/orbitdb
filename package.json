@@ -26,6 +26,7 @@
     "multiformats": "^14.0.0",
     "p-queue": "^10.0.0",
     "timeout-abort-controller": "^3.0.0",
+    "uint8arraylist": "^2.4.8",
     "uint8arrays": "^6.1.1"
   },
   "devDependencies": {

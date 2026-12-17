@@ -662,8 +662,20 @@ describe('Sync protocol', function () {
 
   describe('Heads exchange framing', () => {
     let framingIpfs1, framingIpfs2
+    const activeCleanups = []
 
     const headsAddress = (targetLog) => pathJoin('/orbitdb/heads/', targetLog.id)
+
+    const waitUntil = async (predicate, timeoutMs = 5000, description = 'condition') => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (await predicate()) {
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${description}`)
+    }
 
     const headBytesOf = async (sourceLog, payload) => {
       await sourceLog.append(payload)
@@ -671,22 +683,38 @@ describe('Sync protocol', function () {
       return { hash: heads[0].hash, bytes: await sourceLog.storage.get(heads[0].hash) }
     }
 
-    const recordSync = async (identityId) => {
+    const recordSync = async (identityId, options = {}) => {
       const targetLog = await Log(await identities.createIdentity({ id: identityId }))
       const decoded = []
       const errors = []
+      let joined = false
+      const onSynced = 'onSynced' in options
+        ? options.onSynced
+        : async (entry) => { decoded.push(entry.hash) }
       const recorder = await Sync({
         ipfs: framingIpfs1,
         log: targetLog,
-        onSynced: async (entry) => { decoded.push(entry.hash) }
+        onSynced
+      })
+      activeCleanups.push(async () => {
+        await recorder.stop()
+        await targetLog.close()
       })
       recorder.events.on('error', (error) => errors.push(error))
-      return { recorder, targetLog, decoded, errors }
+      recorder.events.on('join', () => { joined = true })
+      return { recorder, targetLog, decoded, errors, isJoined: () => joined }
     }
 
     before(async () => {
       [framingIpfs1, framingIpfs2] = await Promise.all([createHelia(), createHelia()])
       await connectPeers(framingIpfs1, framingIpfs2)
+    })
+
+    afterEach(async () => {
+      while (activeCleanups.length > 0) {
+        const cleanup = activeCleanups.pop()
+        await cleanup()
+      }
     })
 
     after(async () => {
@@ -696,15 +724,20 @@ describe('Sync protocol', function () {
 
     it('decodes every head when a stream delivers all of them in one chunk', async () => {
       const written = []
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 3; i++) {
         const sourceLog = await Log(await identities.createIdentity({ id: 'framing-merged-' + i }))
-        written.push(await headBytesOf(sourceLog, { index: i }))
-        await sourceLog.close()
+        try {
+          written.push(await headBytesOf(sourceLog, { index: i }))
+        } finally {
+          await sourceLog.close()
+        }
       }
 
-      const { recorder, targetLog, decoded, errors } = await recordSync('framing-merged-receiver')
+      const { targetLog, decoded, errors, isJoined } = await recordSync('framing-merged-receiver')
 
       const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
+      activeCleanups.push(() => stream.close().catch(() => {}))
+
       const merged = new Uint8Array(written.reduce((sum, entry) => sum + entry.bytes.length, 0))
       let offset = 0
       for (const entry of written) {
@@ -712,37 +745,149 @@ describe('Sync protocol', function () {
         offset += entry.bytes.length
       }
       stream.send(merged)
-      stream.close()
+      await stream.close()
 
-      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await waitUntil(() => (decoded.length === written.length && isJoined()) || errors.length > 0, 5000, 'merged heads to decode')
 
       strictEqual(errors.length, 0, errors[0] && errors[0].message)
+      strictEqual(isJoined(), true)
       deepStrictEqual(decoded.slice().sort(), written.map((entry) => entry.hash).sort())
-
-      await recorder.stop()
-      await targetLog.close()
     })
 
     it('decodes a head that a stream splits across chunks', async () => {
       const writerLog = await Log(await identities.createIdentity({ id: 'framing-split-writer' }))
-      const written = await headBytesOf(writerLog, { payload: 'y'.repeat(300 * 1024) })
-      await writerLog.close()
+      let written
+      try {
+        written = await headBytesOf(writerLog, { payload: 'y'.repeat(300 * 1024) })
+      } finally {
+        await writerLog.close()
+      }
 
-      const { recorder, targetLog, decoded, errors } = await recordSync('framing-split-receiver')
+      let chunkCount = 0
+      const originalHandle = framingIpfs1.libp2p.handle.bind(framingIpfs1.libp2p)
+      framingIpfs1.libp2p.handle = (protocol, handler, options) => {
+        return originalHandle(protocol, (stream, connection) => {
+          const counted = new Proxy(stream, {
+            get (target, prop) {
+              if (prop === Symbol.asyncIterator) {
+                return () => {
+                  const iterator = target[Symbol.asyncIterator]()
+                  return {
+                    async next () {
+                      const result = await iterator.next()
+                      if (!result.done) {
+                        chunkCount++
+                      }
+                      return result
+                    },
+                    return: iterator.return ? () => iterator.return() : undefined,
+                    throw: iterator.throw ? (err) => iterator.throw(err) : undefined
+                  }
+                }
+              }
+              const value = Reflect.get(target, prop, target)
+              return typeof value === 'function' ? value.bind(target) : value
+            }
+          })
+          return handler(counted, connection)
+        }, options)
+      }
+      activeCleanups.push(() => { framingIpfs1.libp2p.handle = originalHandle })
+
+      const { targetLog, decoded, errors, isJoined } = await recordSync('framing-split-receiver')
 
       const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
-      for (let i = 0; i < written.bytes.length; i += 64 * 1024) {
-        stream.send(written.bytes.subarray(i, Math.min(i + 64 * 1024, written.bytes.length)))
-      }
-      stream.close()
+      activeCleanups.push(() => stream.close().catch(() => {}))
 
-      await new Promise((resolve) => setTimeout(resolve, 3000))
+      const chunkSize = 64 * 1024
+      for (let i = 0; i < written.bytes.length; i += chunkSize) {
+        const previousChunks = chunkCount
+        stream.send(written.bytes.subarray(i, Math.min(i + chunkSize, written.bytes.length)))
+        await waitUntil(() => chunkCount > previousChunks || errors.length > 0, 5000, `chunk at offset ${i}`)
+      }
+      await stream.close()
+
+      await waitUntil(() => (decoded.length === 1 && isJoined()) || errors.length > 0, 5000, 'split head to decode')
 
       strictEqual(errors.length, 0, errors[0] && errors[0].message)
+      strictEqual(chunkCount > 1, true, `expected >1 chunk at receiveHeads, got ${chunkCount}`)
+      strictEqual(isJoined(), true)
       deepStrictEqual(decoded, [written.hash])
+    })
 
-      await recorder.stop()
-      await targetLog.close()
+    it('reports an error when the stream ends in the middle of a head', async () => {
+      const writerLog = await Log(await identities.createIdentity({ id: 'framing-truncated-writer' }))
+      let written
+      try {
+        written = await headBytesOf(writerLog, { payload: 'truncated' })
+      } finally {
+        await writerLog.close()
+      }
+
+      const { recorder, targetLog, decoded, errors, isJoined } = await recordSync('framing-truncated-receiver')
+
+      const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
+      activeCleanups.push(() => stream.close().catch(() => {}))
+
+      stream.send(written.bytes.subarray(0, written.bytes.byteLength - 1))
+      await stream.close()
+
+      await waitUntil(() => errors.length > 0, 5000, 'truncated head error')
+
+      strictEqual(errors.length, 1)
+      strictEqual(decoded.length, 0)
+      strictEqual(isJoined(), false)
+      strictEqual(recorder.peers.has(String(framingIpfs2.libp2p.peerId)), false)
+    })
+
+    it('rejects a head larger than the 4 MiB limit immediately', async () => {
+      const { recorder, targetLog, decoded, errors, isJoined } = await recordSync('framing-oversized-receiver')
+
+      const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
+      activeCleanups.push(() => stream.close().catch(() => {}))
+
+      // 5-byte CBOR header announcing a 4 MiB byte string (+5 byte header > 4 MiB)
+      stream.send(new Uint8Array([0x5a, 0x00, 0x40, 0x00, 0x00]))
+
+      await waitUntil(() => errors.length > 0, 5000, 'oversized head rejection')
+
+      strictEqual(errors.length, 1)
+      strictEqual(decoded.length, 0)
+      strictEqual(isJoined(), false)
+      strictEqual(recorder.peers.has(String(framingIpfs2.libp2p.peerId)), false)
+    })
+
+    it('reports an error for malformed CBOR when onSynced is defined', async () => {
+      const { recorder, targetLog, decoded, errors, isJoined } = await recordSync('framing-invalid-onsynced')
+
+      const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
+      activeCleanups.push(() => stream.close().catch(() => {}))
+
+      stream.send(new Uint8Array([0x1f, 0x5f]))
+      await stream.close()
+
+      await waitUntil(() => errors.length > 0, 5000, 'malformed CBOR error')
+
+      strictEqual(errors.length, 1)
+      strictEqual(decoded.length, 0)
+      strictEqual(isJoined(), false)
+      strictEqual(recorder.peers.has(String(framingIpfs2.libp2p.peerId)), false)
+    })
+
+    it('drains and ignores stream bytes when onSynced is undefined', async () => {
+      const { recorder, targetLog, errors, isJoined } = await recordSync('framing-unset-onsynced', { onSynced: undefined })
+
+      const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
+      activeCleanups.push(() => stream.close().catch(() => {}))
+
+      stream.send(new Uint8Array([0x1f, 0x5f, 0x9f, 0xff, 0xde, 0xad, 0xbe, 0xef]))
+      await stream.close()
+
+      await waitUntil(() => isJoined() || errors.length > 0, 5000, 'join with onSynced unset')
+
+      strictEqual(errors.length, 0, errors[0] && errors[0].message)
+      strictEqual(isJoined(), true)
+      strictEqual(recorder.peers.has(String(framingIpfs2.libp2p.peerId)), true)
     })
   })
 

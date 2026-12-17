@@ -1,115 +1,12 @@
 import PQueue from 'p-queue'
 import { EventEmitter } from 'events'
 import { TimeoutController } from 'timeout-abort-controller'
+import { Uint8ArrayList } from 'uint8arraylist'
 import pathJoin from './utils/path-join.js'
+import { MaxHeadLength, createCborItemScanner } from './utils/cbor-item-length.js'
 import { Entry } from './oplog/index.js'
 
 const DefaultTimeout = 30000 // 30 seconds
-
-/**
- * Concatenates two byte arrays into a new one.
- * @param {Uint8Array} a
- * @param {Uint8Array} b
- * @return {Uint8Array}
- * @private
- */
-const concatBytes = (a, b) => {
-  if (a.length === 0) return b
-  if (b.length === 0) return a
-
-  const joined = new Uint8Array(a.length + b.length)
-  joined.set(a, 0)
-  joined.set(b, a.length)
-  return joined
-}
-
-/**
- * Returns the length of one dag-cbor item at `offset`, or 0 when the bytes
- * seen so far do not yet hold a complete item.
- *
- * dag-cbor is encoded with definite lengths only, so every item declares its
- * own size up front; the headers of nested items add up to the size of the
- * whole. That makes this a pure length walk with no decoding and no
- * allocation, which is what lets the heads exchange find the boundaries
- * between entries that a stream merged into, or split across, chunks.
- *
- * @param {Uint8Array} bytes
- * @param {number} [offset=0]
- * @return {number}
- * @private
- */
-const cborItemLength = (bytes, offset = 0) => {
-  if (offset >= bytes.length) return 0
-
-  const initial = bytes[offset]
-  const major = initial >> 5
-  const additional = initial & 0x1f
-
-  let headerLength = 1
-  let argument = additional
-  if (additional === 24) {
-    if (offset + 2 > bytes.length) return 0
-    headerLength = 2
-    argument = bytes[offset + 1]
-  } else if (additional === 25) {
-    if (offset + 3 > bytes.length) return 0
-    headerLength = 3
-    argument = (bytes[offset + 1] << 8) | bytes[offset + 2]
-  } else if (additional === 26) {
-    if (offset + 5 > bytes.length) return 0
-    headerLength = 5
-    argument = bytes[offset + 1] * 0x1000000 + ((bytes[offset + 2] << 16) | (bytes[offset + 3] << 8) | bytes[offset + 4])
-  } else if (additional === 27) {
-    if (offset + 9 > bytes.length) return 0
-    headerLength = 9
-    let value = 0n
-    for (let i = 1; i <= 8; i++) {
-      value = (value << 8n) | BigInt(bytes[offset + i])
-    }
-    // Only used as a length; anything this large cannot fit in a chunk.
-    argument = Number(value)
-  } else if (additional === 31) {
-    // dag-cbor rejects indefinite lengths, so this is a malformed entry.
-    throw new Error('CBOR decode error: indefinite length is not allowed in dag-cbor')
-  } else if (additional > 27) {
-    throw new Error('CBOR decode error: reserved additional information ' + additional)
-  }
-
-  if (major === 0 || major === 1) {
-    return headerLength
-  }
-
-  if (major === 7) {
-    // Simple values and floats carry their whole payload in the header.
-    return headerLength
-  }
-
-  if (major === 2 || major === 3) {
-    // Byte and text strings: the argument is the payload length.
-    const end = offset + headerLength + argument
-    if (end > bytes.length) return 0
-    return headerLength + argument
-  }
-
-  if (major === 6) {
-    // Tag: a header followed by exactly one item, eg the CID tag 42.
-    const tagged = cborItemLength(bytes, offset + headerLength)
-    if (tagged === 0) return 0
-    return headerLength + tagged
-  }
-
-  // Arrays (major 4) hold `argument` items; maps (major 5) hold that many
-  // key/value pairs, ie twice as many items.
-  const items = argument * (major === 5 ? 2 : 1)
-  let position = offset + headerLength
-  for (let i = 0; i < items; i++) {
-    const item = cborItemLength(bytes, position)
-    if (item === 0) return 0
-    position += item
-  }
-
-  return position - offset
-}
 
 /**
  * @module Sync
@@ -261,34 +158,66 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
   }
 
   const receiveHeads = async (peerId, stream) => {
-    let buffered = new Uint8Array(0)
+    if (!onSynced) {
+      // Drain incoming bytes without buffering or parsing when no handler is registered.
+      for await (const value of stream) {
+        if (!value) continue
+      }
+      if (started) {
+        await onPeerJoined(peerId)
+      }
+      return
+    }
+
+    const buffered = new Uint8ArrayList()
+    const scanner = createCborItemScanner(MaxHeadLength)
+    const appendBuffered = (bytes) => {
+      buffered.append(bytes)
+      if (buffered.byteLength > MaxHeadLength) {
+        throw new Error(`CBOR item exceeds maximum length of ${MaxHeadLength} bytes`)
+      }
+    }
 
     for await (const value of stream) {
-      buffered = concatBytes(buffered, value.subarray())
-
+      if (!value) {
+        continue
+      }
       // A stream chunk does not always hold exactly one head. libp2p merges
       // heads that were sent separately into one chunk when the receiver is
       // not reading yet, and it splits a head that exceeds the muxer's
       // message size across chunks. Both lose the boundaries that used to be
-      // implied by a chunk, so walk the dag-cbor items instead.
-      let offset = 0
-      for (;;) {
-        const length = cborItemLength(buffered, offset)
-        if (length === 0) break
-
-        if (onSynced) {
-          const headBytes = buffered.subarray(offset, offset + length)
-          const entry = await Entry.decode(headBytes, log.encryption.replication?.decrypt, log.encryption.data?.decrypt)
-          await onSynced(entry)
+      // implied by a chunk, so scan the definite-length dag-cbor items
+      // incrementally as chunks arrive.
+      const chunks = value instanceof Uint8Array ? [value] : value
+      for (const chunk of chunks) {
+        if (chunk.byteLength === 0) {
+          continue
         }
-
-        offset += length
+        let offset = 0
+        while (offset < chunk.byteLength) {
+          const startOffset = offset
+          const result = scanner.advance(chunk, offset)
+          offset = result.offset
+          if (result.itemLength > 0) {
+            let headBytes
+            if (buffered.byteLength > 0) {
+              appendBuffered(chunk.subarray(startOffset, offset))
+              headBytes = buffered.subarray()
+              buffered.consume(buffered.byteLength)
+            } else {
+              headBytes = chunk.subarray(startOffset, offset)
+            }
+            const entry = await Entry.decode(headBytes, log.encryption.replication?.decrypt, log.encryption.data?.decrypt)
+            await onSynced(entry)
+          } else {
+            appendBuffered(startOffset === 0 ? chunk : chunk.subarray(startOffset))
+          }
+        }
       }
+    }
 
-      // Keep the bytes of the head that is still arriving for the next chunk.
-      if (offset > 0) {
-        buffered = buffered.subarray(offset)
-      }
+    if (buffered.byteLength > 0) {
+      throw new Error(`Heads exchange ended with ${buffered.byteLength} incomplete bytes`)
     }
 
     if (started) {
