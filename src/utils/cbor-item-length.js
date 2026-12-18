@@ -1,5 +1,6 @@
 // Default limit of a libp2p stream read buffer and a bitswap message.
 const MaxHeadLength = 4 * 1024 * 1024 // 4 MiB
+const MaxNestingDepth = 256
 
 const PHASE_INITIAL = 0
 const PHASE_ARGUMENT = 1
@@ -15,12 +16,16 @@ const PHASE_SKIP = 2
  * call-stack depth.
  *
  * @param {number} [maxLength=MaxHeadLength] Maximum allowed byte length for a single item.
+ * @param {number} [maxDepth=MaxNestingDepth] Maximum allowed container/tag nesting depth.
  * @return {Object} Scanner with `advance(chunk, offset)` and `pendingBytes()`.
  * @private
  */
-const createCborItemScanner = (maxLength = MaxHeadLength) => {
+const createCborItemScanner = (maxLength = MaxHeadLength, maxDepth = MaxNestingDepth) => {
   if (typeof maxLength !== 'number' || Number.isNaN(maxLength) || maxLength < 0) {
     throw new RangeError(`Invalid maxLength: ${maxLength}`)
+  }
+  if (typeof maxDepth !== 'number' || Number.isNaN(maxDepth) || maxDepth < 0) {
+    throw new RangeError(`Invalid maxDepth: ${maxDepth}`)
   }
 
   const maxBigInt = Number.isFinite(maxLength) ? BigInt(Math.floor(maxLength)) : null
@@ -28,6 +33,7 @@ const createCborItemScanner = (maxLength = MaxHeadLength) => {
   let phase = PHASE_INITIAL
   let itemBytes = 0
   let remaining = 1
+  let stack = [1]
   let pendingMajor = 0
   let argRemaining = 0
   let argValue = 0n
@@ -37,6 +43,7 @@ const createCborItemScanner = (maxLength = MaxHeadLength) => {
     phase = PHASE_INITIAL
     itemBytes = 0
     remaining = 1
+    stack = [1]
     pendingMajor = 0
     argRemaining = 0
     argValue = 0n
@@ -64,8 +71,22 @@ const createCborItemScanner = (maxLength = MaxHeadLength) => {
     assertWithinLimit(minArg * factor, -1)
   }
 
+  const popCompletedFrames = () => {
+    while (stack.length > 0 && stack[stack.length - 1] === 0) {
+      stack.pop()
+    }
+  }
+
+  const checkDepthLimit = () => {
+    // Root slot sits at stack[0]; opening a non-empty container or tag pushes at stack[stack.length].
+    if (Number.isFinite(maxDepth) && stack.length > maxDepth) {
+      throw new Error(`CBOR item exceeds maximum nesting depth of ${maxDepth}`)
+    }
+  }
+
   const finishHeader = () => {
     remaining--
+    stack[stack.length - 1]--
 
     if (pendingMajor === 2 || pendingMajor === 3) {
       assertWithinLimit(argValue)
@@ -74,6 +95,7 @@ const createCborItemScanner = (maxLength = MaxHeadLength) => {
       }
       skipRemaining = Number(argValue)
       if (skipRemaining > 0) {
+        popCompletedFrames()
         phase = PHASE_SKIP
         return
       }
@@ -84,17 +106,25 @@ const createCborItemScanner = (maxLength = MaxHeadLength) => {
       if (maxBigInt === null && count > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new Error(`CBOR container item count exceeds safe integer range: ${count}`)
       }
-      remaining += Number(count)
+      if (count > 0n) {
+        checkDepthLimit()
+        const itemCount = Number(count)
+        stack.push(itemCount)
+        remaining += itemCount
+      }
     } else if (pendingMajor === 6) {
       remaining++
       assertWithinLimit()
+      checkDepthLimit()
+      stack.push(1)
     }
 
+    popCompletedFrames()
     phase = PHASE_INITIAL
   }
 
   const completeIfDone = (offset) => {
-    if (remaining === 0 && phase === PHASE_INITIAL) {
+    if (stack.length === 0 && phase === PHASE_INITIAL) {
       const itemLength = itemBytes
       reset()
       return { itemLength, offset }
@@ -184,11 +214,12 @@ const createCborItemScanner = (maxLength = MaxHeadLength) => {
  *
  * @param {Uint8Array|Uint8ArrayList} bytes
  * @param {number} [maxLength=MaxHeadLength]
+ * @param {number} [maxDepth=MaxNestingDepth]
  * @return {number}
  * @private
  */
-const cborItemLength = (bytes, maxLength = MaxHeadLength) => {
-  const scanner = createCborItemScanner(maxLength)
+const cborItemLength = (bytes, maxLength = MaxHeadLength, maxDepth = MaxNestingDepth) => {
+  const scanner = createCborItemScanner(maxLength, maxDepth)
   const chunks = bytes instanceof Uint8Array ? [bytes] : bytes
   for (const chunk of chunks) {
     if (chunk.byteLength === 0) {
@@ -204,6 +235,7 @@ const cborItemLength = (bytes, maxLength = MaxHeadLength) => {
 
 export {
   MaxHeadLength,
+  MaxNestingDepth,
   createCborItemScanner,
   cborItemLength
 }
