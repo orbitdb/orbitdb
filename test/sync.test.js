@@ -11,6 +11,7 @@ import IPFSBlockStorage from '../src/storage/ipfs-block.js'
 import ComposedStorage from '../src/storage/composed.js'
 import createHelia from './utils/create-helia.js'
 import pathJoin from '../src/utils/path-join.js'
+import { MaxNestingDepth } from '../src/utils/cbor-item-length.js'
 
 const keysPath = './testkeys'
 
@@ -852,6 +853,35 @@ describe('Sync protocol', function () {
       await waitUntil(() => errors.length > 0, 5000, 'oversized head rejection')
 
       strictEqual(errors.length, 1)
+      strictEqual(decoded.length, 0)
+      strictEqual(isJoined(), false)
+      strictEqual(recorder.peers.has(String(framingIpfs2.libp2p.peerId)), false)
+    })
+
+    it('rejects deeply nested heads exceeding MaxNestingDepth before Entry.decode', async () => {
+      let decodeCalls = 0
+      const originalDecode = Entry.decode
+      Entry.decode = (...args) => {
+        decodeCalls++
+        return originalDecode(...args)
+      }
+      activeCleanups.push(() => { Entry.decode = originalDecode })
+
+      const { recorder, targetLog, decoded, errors, isJoined } = await recordSync('framing-deep-nesting-receiver')
+
+      const stream = await framingIpfs2.libp2p.dialProtocol(framingIpfs1.libp2p.peerId, headsAddress(targetLog))
+      activeCleanups.push(() => stream.close().catch(() => {}))
+
+      const deep = new Uint8Array(MaxNestingDepth + 2)
+      deep.fill(0x81, 0, MaxNestingDepth + 1)
+      deep[MaxNestingDepth + 1] = 0x00
+      stream.send(deep)
+
+      await waitUntil(() => errors.length > 0, 5000, 'excessive nesting depth rejection')
+
+      strictEqual(errors.length, 1)
+      strictEqual(/exceeds maximum nesting depth/.test(errors[0].message), true, errors[0].message)
+      strictEqual(decodeCalls, 0)
       strictEqual(decoded.length, 0)
       strictEqual(isJoined(), false)
       strictEqual(recorder.peers.has(String(framingIpfs2.libp2p.peerId)), false)

@@ -2,12 +2,12 @@ import { deepStrictEqual, strictEqual, throws } from 'assert'
 import * as dagCbor from '@ipld/dag-cbor'
 import { CID } from 'multiformats/cid'
 import { Uint8ArrayList } from 'uint8arraylist'
-import { MaxHeadLength, createCborItemScanner, cborItemLength } from '../src/utils/cbor-item-length.js'
+import { MaxHeadLength, MaxNestingDepth, createCborItemScanner, cborItemLength } from '../src/utils/cbor-item-length.js'
 
 const list = (...parts) => new Uint8ArrayList(...parts.map((part) => Uint8Array.from(part)))
 
-const scanChunks = (chunks, maxLength = MaxHeadLength) => {
-  const scanner = createCborItemScanner(maxLength)
+const scanChunks = (chunks, maxLength = MaxHeadLength, maxDepth = MaxNestingDepth) => {
+  const scanner = createCborItemScanner(maxLength, maxDepth)
   const lengths = []
   for (const chunk of chunks) {
     let offset = 0
@@ -185,19 +185,77 @@ describe('cborItemLength and createCborItemScanner', () => {
     }
   })
 
-  it('handles deep 0x81 nesting under 4 MiB without stack overflow', () => {
-    const depth = 200 * 1024
-    const deep = new Uint8Array(depth + 1)
-    deep.fill(0x81, 0, depth)
-    deep[depth] = 0x00
+  it('enforces MaxNestingDepth by default and allows deep 0x81 nesting with Infinity', () => {
+    const nestedItem = (prefixByte, depth, leaf = new Uint8Array([0x00])) => {
+      const bytes = new Uint8Array(depth + leaf.byteLength)
+      bytes.fill(prefixByte, 0, depth)
+      bytes.set(leaf, depth)
+      return bytes
+    }
 
-    strictEqual(cborItemLength(deep, MaxHeadLength), depth + 1)
-    const { lengths, pending } = scanChunks(chunkBuffer(deep, 4096), MaxHeadLength)
+    // Exact MaxNestingDepth arrays scan cleanly and decode via @ipld/dag-cbor
+    const exactArrays = nestedItem(0x81, MaxNestingDepth)
+    strictEqual(cborItemLength(exactArrays), exactArrays.byteLength)
+    const exactArraysSplit = scanChunks(chunkBuffer(exactArrays, 17))
+    deepStrictEqual(exactArraysSplit.lengths, [exactArrays.byteLength])
+    strictEqual(exactArraysSplit.pending, 0)
+    let decoded = dagCbor.decode(exactArrays)
+    let levels = 0
+    while (Array.isArray(decoded)) {
+      levels++
+      decoded = decoded[0]
+    }
+    strictEqual(levels, MaxNestingDepth)
+    strictEqual(decoded, 0)
+
+    // Exact MaxNestingDepth tags, empty container, string leaf, and sibling branches at MaxNestingDepth
+    const exactTags = nestedItem(0xc0, MaxNestingDepth)
+    strictEqual(cborItemLength(exactTags), exactTags.byteLength)
+    const exactEmpty = nestedItem(0x81, MaxNestingDepth, new Uint8Array([0x80]))
+    strictEqual(cborItemLength(exactEmpty), exactEmpty.byteLength)
+    const exactString = nestedItem(0x81, MaxNestingDepth, new Uint8Array([0x61, 0x61]))
+    strictEqual(cborItemLength(exactString), exactString.byteLength)
+    const siblingBranches = nestedItem(
+      0x81,
+      MaxNestingDepth - 2,
+      new Uint8Array([0x82, 0x81, 0x01, 0x81, 0x02])
+    )
+    strictEqual(cborItemLength(siblingBranches), siblingBranches.byteLength)
+
+    // MaxNestingDepth + 1 arrays, tags, and mixed array+tag reject
+    const tooDeepArrays = nestedItem(0x81, MaxNestingDepth + 1)
+    throws(() => cborItemLength(tooDeepArrays), /exceeds maximum nesting depth/)
+    throws(() => scanChunks(chunkBuffer(tooDeepArrays, 17)), /exceeds maximum nesting depth/)
+
+    const tooDeepTags = nestedItem(0xc0, MaxNestingDepth + 1)
+    throws(() => cborItemLength(tooDeepTags), /exceeds maximum nesting depth/)
+
+    const tooDeepMixed = nestedItem(0x81, MaxNestingDepth, new Uint8Array([0xc0, 0x00]))
+    throws(() => cborItemLength(tooDeepMixed), /exceeds maximum nesting depth/)
+
+    // 200 KiB 0x81 + 0x00 rejects under default MaxNestingDepth, and scans cleanly under Infinity
+    const depth = 200 * 1024
+    const deep = nestedItem(0x81, depth)
+    throws(() => cborItemLength(deep, MaxHeadLength), /exceeds maximum nesting depth/)
+    throws(() => scanChunks(chunkBuffer(deep, 4096), MaxHeadLength), /exceeds maximum nesting depth/)
+
+    strictEqual(cborItemLength(deep, MaxHeadLength, Infinity), depth + 1)
+    const { lengths, pending } = scanChunks(chunkBuffer(deep, 4096), MaxHeadLength, Infinity)
     deepStrictEqual(lengths, [depth + 1])
     strictEqual(pending, 0)
+
+    // Validates maxDepth and enforces maxDepth = 0
+    throws(() => createCborItemScanner(MaxHeadLength, -1), RangeError)
+    throws(() => createCborItemScanner(MaxHeadLength, NaN), RangeError)
+    throws(() => createCborItemScanner(MaxHeadLength, '256'), RangeError)
+    throws(() => cborItemLength(new Uint8Array([0x00]), MaxHeadLength, -1), RangeError)
+    strictEqual(cborItemLength(new Uint8Array([0x00]), MaxHeadLength, 0), 1)
+    strictEqual(cborItemLength(new Uint8Array([0x80]), MaxHeadLength, 0), 1)
+    throws(() => cborItemLength(new Uint8Array([0x81, 0x00]), MaxHeadLength, 0), /exceeds maximum nesting depth of 0/)
+    throws(() => cborItemLength(new Uint8Array([0xc0, 0x00]), MaxHeadLength, 0), /exceeds maximum nesting depth of 0/)
   })
 
-  it('scans many small items incrementally in linear time', () => {
+  it('scans many small items incrementally', () => {
     const count = 200000
     const bytes = new Uint8Array(5 + count)
     bytes[0] = 0x9a // 4-byte definite array
@@ -246,7 +304,7 @@ describe('cborItemLength and createCborItemScanner', () => {
     // Unbounded 0x81 nesting past 4 MiB rejects before reading 4 MiB + 1 bytes
     const overDeep = new Uint8Array(MaxHeadLength)
     overDeep.fill(0x81)
-    throws(() => scanChunks([overDeep]), /exceeds maximum length/)
+    throws(() => scanChunks([overDeep], MaxHeadLength, Infinity), /exceeds maximum length/)
   })
 
   it('throws on indefinite lengths and reserved additional information', () => {
