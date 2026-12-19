@@ -209,4 +209,29 @@ describe('KeyValue Database Replication', function () {
       { key: 'init', value: true }
     ])
   })
+
+  it('orders concurrent writes by two writers the same way on both peers', async () => {
+    // Both writers set the same key before they sync, so both entries have
+    // clock time 1. Last-write-wins then orders the two entries by clock id,
+    // and the entry with the greater clock id is the latest write. The test
+    // uses its own address, so no entries of the tests above are in the logs.
+    const address = 'kv-concurrent-writers'
+    kv1 = await KeyValue()({ ipfs: ipfs1, identity: testIdentity1, address, directory: './orbitdb1', syncAutomatically: false })
+    kv2 = await KeyValue()({ ipfs: ipfs2, identity: testIdentity2, address, directory: './orbitdb2', syncAutomatically: false })
+
+    await kv1.set('hello', 'from userA')
+    await kv2.set('hello', 'from userB')
+
+    await kv1.sync.start()
+    await kv2.sync.start()
+
+    const replicated = async () => (await kv1.log.values()).length === 2 && (await kv2.log.values()).length === 2
+    await waitFor(replicated, () => true)
+
+    deepStrictEqual((await kv1.log.values()).map(e => e.clock.time), [1, 1])
+
+    const expected = testIdentity1.publicKey > testIdentity2.publicKey ? 'from userA' : 'from userB'
+    deepStrictEqual(await kv1.get('hello'), expected)
+    deepStrictEqual(await kv2.get('hello'), expected)
+  })
 })
