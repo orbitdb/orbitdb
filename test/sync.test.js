@@ -922,157 +922,198 @@ describe('Sync protocol', function () {
   })
 
   describe('Heads exchange stream cleanup', () => {
-    const activeCleanups = []
+    const headCount = 20
+    const headSize = 1000
+    const malformedHead = new Uint8Array([0xff])
 
-    const waitUntil = async (predicate, timeoutMs = 5000, description = 'condition') => {
-      const deadline = Date.now() + timeoutMs
-      while (Date.now() < deadline) {
-        if (predicate()) {
-          return
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25))
-      }
-      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${description}`)
-    }
+    let localIpfs, remoteIpfs
+    let cleanups
 
-    const makeStream = (chunks) => {
-      const calls = { abort: [], close: 0 }
-      const stream = {
-        calls,
-        abort (error) {
-          calls.abort.push(error)
-        },
-        close () {
-          calls.close++
-        },
-        async * [Symbol.asyncIterator] () {
-          for (const chunk of chunks) {
-            yield chunk
-          }
-        }
-      }
-      return stream
-    }
+    before(async () => {
+      [localIpfs, remoteIpfs] = await Promise.all([createHelia(), createHelia()])
+      await connectPeers(localIpfs, remoteIpfs)
+    })
 
-    const createHarness = async (logId, dialProtocol) => {
-      let handler = null
-      const pubsubListeners = new Map()
-      const pubsub = {
-        addEventListener (name, listener) {
-          pubsubListeners.set(name, listener)
-        },
-        removeEventListener (name) {
-          pubsubListeners.delete(name)
-        },
-        async subscribe () {},
-        async unsubscribe () {}
-      }
-      const libp2p = {
-        status: 'started',
-        services: { pubsub },
-        async handle (protocol, listener) {
-          if (protocol === pathJoin('/orbitdb/heads/', logId)) {
-            handler = listener
-          }
-        },
-        async unhandle () {},
-        addEventListener () {},
-        removeEventListener () {},
-        dialProtocol
-      }
-      const log = {
-        id: logId,
-        heads: async () => [],
-        storage: { get: async () => null },
-        encryption: {}
-      }
-      const errors = []
-      const sync = await Sync({
-        ipfs: { libp2p },
-        log,
-        onSynced: async () => {}
-      })
-      sync.events.on('error', (error) => errors.push(error))
-      activeCleanups.push(() => sync.stop())
-      return {
-        sync,
-        errors,
-        handler: (stream, connection) => handler(stream, connection),
-        subscriptionChange: (event) => pubsubListeners.get('subscription-change')(event)
-      }
-    }
+    after(async () => {
+      await localIpfs.stop()
+      await remoteIpfs.stop()
+    })
+
+    beforeEach(() => {
+      cleanups = []
+    })
 
     afterEach(async () => {
-      while (activeCleanups.length > 0) {
-        const cleanup = activeCleanups.pop()
+      for (const cleanup of cleanups.reverse()) {
         await cleanup()
       }
     })
 
-    it('aborts the incoming stream when receiving heads fails', async () => {
-      const harness = await createHarness('abort-receive', async () => {
-        throw new Error('unexpected dial')
+    // Opens a real libp2p stream and returns both of its ends
+    const openStream = async (protocol) => {
+      const inbound = new Promise((resolve) => {
+        remoteIpfs.libp2p.handle(protocol, (stream) => resolve(stream))
       })
-      const stream = makeStream([new Uint8Array([0xff])])
+      cleanups.push(() => remoteIpfs.libp2p.unhandle(protocol))
+      const local = await localIpfs.libp2p.dialProtocol(remoteIpfs.libp2p.peerId, protocol)
+      const remote = await inbound
+      cleanups.push(() => {
+        local.abort(new Error('test ended'))
+        remote.abort(new Error('test ended'))
+      })
+      return { local, remote }
+    }
 
-      await harness.handler(stream, { remotePeer: 'peer-receiver' })
-
-      strictEqual(harness.errors.length, 1)
-      strictEqual(stream.calls.abort.length, 1)
-      strictEqual(stream.calls.abort[0], harness.errors[0])
-      strictEqual(harness.sync.peers.has('peer-receiver'), false)
-    })
-
-    it('aborts the dialed stream when the heads exchange fails', async () => {
-      const stream = makeStream([new Uint8Array([0xff])])
-      const harness = await createHarness('abort-dial', async () => stream)
-
-      harness.subscriptionChange({
-        detail: {
-          peerId: 'peer-dial',
-          subscriptions: [{ topic: 'abort-dial', subscribe: true }]
+    // Reads everything the remote end receives
+    const readAll = async (stream) => {
+      let byteLength = 0
+      try {
+        for await (const chunk of stream) {
+          byteLength += chunk.byteLength
         }
+      } catch (error) {
+        return { byteLength, error }
+      }
+      return { byteLength, error: null }
+    }
+
+    // Starts Sync with a log whose heads take 5 ms each to read from storage
+    const createSync = async (logId, { dialProtocol, get } = {}) => {
+      let handler
+      const listeners = new Map()
+      const pubsub = {
+        addEventListener: (name, listener) => listeners.set(name, listener),
+        removeEventListener: (name) => listeners.delete(name),
+        subscribe: async () => {},
+        unsubscribe: async () => {}
+      }
+      const libp2p = {
+        status: 'started',
+        services: { pubsub },
+        handle: async (protocol, listener) => { handler = listener },
+        unhandle: async () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dialProtocol
+      }
+      const readHead = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return new Uint8Array(headSize)
+      }
+      const log = {
+        id: logId,
+        heads: async () => Array.from({ length: headCount }, (_, i) => ({ hash: `${i}` })),
+        storage: { get: get ?? readHead },
+        encryption: {}
+      }
+      const sync = await Sync({ ipfs: { libp2p }, log, onSynced: async () => {} })
+      cleanups.push(() => sync.stop())
+      const errors = []
+      sync.events.on('error', (error) => errors.push(error))
+      const changeSubscription = (peerId, subscribe) => listeners.get('subscription-change')({
+        detail: { peerId, subscriptions: [{ topic: logId, subscribe }] }
+      })
+      return { sync, errors, handler, changeSubscription }
+    }
+
+    // Both ends of the exchange run the same steps after the stream is open
+    const sides = {
+      receiving: async (name, options) => {
+        const streams = await openStream(`/test/${name}`)
+        const harness = await createSync(name, options)
+        return { ...streams, ...harness, start: () => harness.handler(streams.local, { remotePeer: 'peer' }) }
+      },
+      dialing: async (name, options) => {
+        const streams = await openStream(`/test/${name}`)
+        const harness = await createSync(name, { ...options, dialProtocol: async () => streams.local })
+        return { ...streams, ...harness, start: () => harness.changeSubscription('peer', true) }
+      }
+    }
+
+    for (const [side, setup] of Object.entries(sides)) {
+      it(`still sends every head when receiving fails on the ${side} side`, async () => {
+        const { local, remote, sync, errors, start } = await setup(`receive-fails-${side}`)
+        const received = readAll(remote)
+
+        remote.send(malformedHead)
+        start()
+
+        deepStrictEqual(await received, { byteLength: headCount * headSize, error: null })
+        strictEqual(errors.length, 1)
+        strictEqual(sync.peers.has('peer'), false)
+
+        // Bytes that arrive after the failure are discarded, not buffered
+        remote.send(new Uint8Array(headSize))
+        await remote.close()
+        await waitFor(() => local.remoteWriteStatus, () => 'closed', 10)
+        strictEqual(local.readBufferLength, 0)
+        strictEqual(local.status, 'closed')
       })
 
-      await waitUntil(() => harness.errors.length > 0, 5000, 'heads exchange error')
+      it(`resets the stream when sending fails on the ${side} side`, async () => {
+        const failure = new Error('storage failed')
+        const { local, remote, sync, errors, start } = await setup(`send-fails-${side}`, {
+          get: async () => { throw failure }
+        })
+        const received = readAll(remote)
 
-      strictEqual(harness.errors.length, 1)
-      strictEqual(stream.calls.abort.length, 1)
-      strictEqual(stream.calls.abort[0], harness.errors[0])
-      strictEqual(harness.sync.peers.has('peer-dial'), false)
+        start()
+
+        strictEqual((await received).error?.name, 'StreamResetError')
+        deepStrictEqual(errors, [failure])
+        strictEqual(local.status, 'aborted')
+        strictEqual(sync.peers.has('peer'), false)
+      })
+    }
+
+    it('resets the stream when sending fails after receiving has failed', async () => {
+      let failSend
+      const { local, remote, errors, start } = await sides.receiving('both-fail', {
+        get: () => new Promise((resolve, reject) => { failSend = reject })
+      })
+      const received = readAll(remote)
+
+      remote.send(malformedHead)
+      await start()
+      strictEqual(errors.length, 1)
+      strictEqual(local.status, 'open')
+
+      failSend(new Error('storage failed'))
+
+      strictEqual((await received).error?.name, 'StreamResetError')
+      strictEqual(local.status, 'aborted')
+      strictEqual(errors.length, 1)
     })
 
     it('handles a dial failure before a stream exists', async () => {
-      let dialedResolve
-      const dialed = new Promise((resolve) => { dialedResolve = resolve })
+      const unhandled = []
+      const isBrowser = typeof window !== 'undefined'
+      const onUnhandled = (event) => unhandled.push(isBrowser ? event.reason : event)
+      if (isBrowser) {
+        window.addEventListener('unhandledrejection', onUnhandled)
+        cleanups.push(() => window.removeEventListener('unhandledrejection', onUnhandled))
+      } else {
+        process.on('unhandledRejection', onUnhandled)
+        cleanups.push(() => process.off('unhandledRejection', onUnhandled))
+      }
+
       const unsupported = new Error('protocol not supported')
       unsupported.name = 'UnsupportedProtocolError'
-      const harness = await createHarness('abort-dial-reject', async () => {
-        dialedResolve()
-        throw unsupported
+      const { sync, errors, changeSubscription } = await createSync('dial-fails', {
+        dialProtocol: async () => { throw unsupported }
       })
+      const left = new Promise((resolve) => sync.events.on('leave', resolve))
 
-      harness.subscriptionChange({
-        detail: {
-          peerId: 'peer-reject',
-          subscriptions: [{ topic: 'abort-dial-reject', subscribe: true }]
-        }
-      })
-      await dialed
+      // Tasks run in order, so the second one finishes after the failed dial
+      changeSubscription('peer', true)
+      changeSubscription('peer-after', false)
+      strictEqual(await left, 'peer-after')
+      // Unhandled rejections are reported after the microtask queue is empty
+      await new Promise((resolve) => setTimeout(resolve, 50))
 
-      let leftPeer = null
-      harness.sync.events.on('leave', (peerId) => { leftPeer = peerId })
-      harness.subscriptionChange({
-        detail: {
-          peerId: 'peer-after',
-          subscriptions: [{ topic: 'abort-dial-reject', subscribe: false }]
-        }
-      })
-
-      await waitUntil(() => leftPeer === 'peer-after', 5000, 'dial rejection to finish')
-
-      strictEqual(harness.errors.length, 0)
-      strictEqual(harness.sync.peers.has('peer-reject'), false)
+      deepStrictEqual(unhandled, [])
+      deepStrictEqual(errors, [])
+      strictEqual(sync.peers.has('peer'), false)
     })
   })
 
