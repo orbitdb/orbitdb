@@ -921,6 +921,161 @@ describe('Sync protocol', function () {
     })
   })
 
+  describe('Heads exchange stream cleanup', () => {
+    const activeCleanups = []
+
+    const waitUntil = async (predicate, timeoutMs = 5000, description = 'condition') => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (predicate()) {
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${description}`)
+    }
+
+    const makeStream = (chunks) => {
+      const calls = { abort: [], close: 0 }
+      const stream = {
+        calls,
+        abort (error) {
+          calls.abort.push(error)
+        },
+        close () {
+          calls.close++
+        },
+        async * [Symbol.asyncIterator] () {
+          for (const chunk of chunks) {
+            yield chunk
+          }
+        }
+      }
+      return stream
+    }
+
+    const createHarness = async (logId, dialProtocol) => {
+      let handler = null
+      const pubsubListeners = new Map()
+      const pubsub = {
+        addEventListener (name, listener) {
+          pubsubListeners.set(name, listener)
+        },
+        removeEventListener (name) {
+          pubsubListeners.delete(name)
+        },
+        async subscribe () {},
+        async unsubscribe () {}
+      }
+      const libp2p = {
+        status: 'started',
+        services: { pubsub },
+        async handle (protocol, listener) {
+          if (protocol === pathJoin('/orbitdb/heads/', logId)) {
+            handler = listener
+          }
+        },
+        async unhandle () {},
+        addEventListener () {},
+        removeEventListener () {},
+        dialProtocol
+      }
+      const log = {
+        id: logId,
+        heads: async () => [],
+        storage: { get: async () => null },
+        encryption: {}
+      }
+      const errors = []
+      const sync = await Sync({
+        ipfs: { libp2p },
+        log,
+        onSynced: async () => {}
+      })
+      sync.events.on('error', (error) => errors.push(error))
+      activeCleanups.push(() => sync.stop())
+      return {
+        sync,
+        errors,
+        handler: (stream, connection) => handler(stream, connection),
+        subscriptionChange: (event) => pubsubListeners.get('subscription-change')(event)
+      }
+    }
+
+    afterEach(async () => {
+      while (activeCleanups.length > 0) {
+        const cleanup = activeCleanups.pop()
+        await cleanup()
+      }
+    })
+
+    it('aborts the incoming stream when receiving heads fails', async () => {
+      const harness = await createHarness('abort-receive', async () => {
+        throw new Error('unexpected dial')
+      })
+      const stream = makeStream([new Uint8Array([0xff])])
+
+      await harness.handler(stream, { remotePeer: 'peer-receiver' })
+
+      strictEqual(harness.errors.length, 1)
+      strictEqual(stream.calls.abort.length, 1)
+      strictEqual(stream.calls.abort[0], harness.errors[0])
+      strictEqual(harness.sync.peers.has('peer-receiver'), false)
+    })
+
+    it('aborts the dialed stream when the heads exchange fails', async () => {
+      const stream = makeStream([new Uint8Array([0xff])])
+      const harness = await createHarness('abort-dial', async () => stream)
+
+      harness.subscriptionChange({
+        detail: {
+          peerId: 'peer-dial',
+          subscriptions: [{ topic: 'abort-dial', subscribe: true }]
+        }
+      })
+
+      await waitUntil(() => harness.errors.length > 0, 5000, 'heads exchange error')
+
+      strictEqual(harness.errors.length, 1)
+      strictEqual(stream.calls.abort.length, 1)
+      strictEqual(stream.calls.abort[0], harness.errors[0])
+      strictEqual(harness.sync.peers.has('peer-dial'), false)
+    })
+
+    it('handles a dial failure before a stream exists', async () => {
+      let dialedResolve
+      const dialed = new Promise((resolve) => { dialedResolve = resolve })
+      const unsupported = new Error('protocol not supported')
+      unsupported.name = 'UnsupportedProtocolError'
+      const harness = await createHarness('abort-dial-reject', async () => {
+        dialedResolve()
+        throw unsupported
+      })
+
+      harness.subscriptionChange({
+        detail: {
+          peerId: 'peer-reject',
+          subscriptions: [{ topic: 'abort-dial-reject', subscribe: true }]
+        }
+      })
+      await dialed
+
+      let leftPeer = null
+      harness.sync.events.on('leave', (peerId) => { leftPeer = peerId })
+      harness.subscriptionChange({
+        detail: {
+          peerId: 'peer-after',
+          subscriptions: [{ topic: 'abort-dial-reject', subscribe: false }]
+        }
+      })
+
+      await waitUntil(() => leftPeer === 'peer-after', 5000, 'dial rejection to finish')
+
+      strictEqual(harness.errors.length, 0)
+      strictEqual(harness.sync.peers.has('peer-reject'), false)
+    })
+  })
+
   describe('Timeouts', () => {
     let sync1, sync2
     let log1, log2

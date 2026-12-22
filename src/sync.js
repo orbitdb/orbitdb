@@ -235,6 +235,7 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
       ])
     } catch (e) {
       peers.delete(peerId)
+      stream.abort(e)
       events.emit('error', e)
     }
   }
@@ -253,17 +254,19 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
         }
         const timeoutController = new TimeoutController(timeout)
         const { signal } = timeoutController
+        let stream
         try {
           peers.add(peerId)
           // Heads are small and fit a circuit relay's limits, so they are
           // exchanged before a relayed connection is upgraded to a direct one.
-          const stream = await libp2p.dialProtocol(remotePeer, headsSyncAddress, { signal, runOnLimitedConnection: true })
+          stream = await libp2p.dialProtocol(remotePeer, headsSyncAddress, { signal, runOnLimitedConnection: true })
           await Promise.all([
             receiveHeads(peerId, stream),
             sendHeads(stream).then(() => stream.close())
           ])
         } catch (e) {
           peers.delete(peerId)
+          stream?.abort(e)
           if (e.name === 'UnsupportedProtocolError') {
             // Skip peer, they don't have this database currently
           } else {
