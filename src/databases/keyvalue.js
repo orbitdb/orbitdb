@@ -7,6 +7,7 @@
  * @augments module:Databases~Database
  */
 import Database from '../database.js'
+import isSameKey from '../utils/is-same-key.js'
 
 const type = 'keyvalue'
 
@@ -55,9 +56,9 @@ const KeyValue = () => async ({ ipfs, identity, address, name, access, directory
   const get = async (key) => {
     for await (const entry of log.traverse()) {
       const { op, key: k, value } = entry.payload
-      if (op === 'PUT' && k === key) {
+      if (op === 'PUT' && isSameKey(k, key)) {
         return value
-      } else if (op === 'DEL' && k === key) {
+      } else if (op === 'DEL' && isSameKey(k, key)) {
         return
       }
     }

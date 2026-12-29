@@ -13,6 +13,7 @@
  * @augments module:Databases~Database
  */
 import Database from '../database.js'
+import isSameKey from '../utils/is-same-key.js'
 
 const type = 'documents'
 
@@ -70,7 +71,7 @@ const Documents = ({ indexBy } = DefaultOptions) => async ({ ipfs, identity, add
    */
   const get = async (key) => {
     for await (const doc of iterator()) {
-      if (key === doc.key) {
+      if (isSameKey(key, doc.key)) {
         return doc
       }
     }

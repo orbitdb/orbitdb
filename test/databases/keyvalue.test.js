@@ -103,6 +103,29 @@ describe('KeyValue Database', function () {
       strictEqual(actual, expected)
     })
 
+    it('uses the same key rule in get and all', async () => {
+      await db.put(1, 'number key')
+      await db.put('1', 'string key')
+
+      const all = await db.all()
+      deepStrictEqual(all.map(({ key, value }) => ({ key, value })), [{ key: '1', value: 'string key' }])
+      strictEqual(await db.get('1'), 'string key')
+      strictEqual(await db.get(1), 'string key')
+
+      await db.del('1')
+      deepStrictEqual(await db.all(), [])
+      strictEqual(await db.get(1), undefined)
+    })
+
+    it('gets a value when another key has no string form', async () => {
+      const key = { toString: 1 }
+      await db.put('key1', 'value1')
+      await db.put(key, 'value2')
+
+      strictEqual(await db.get('key1'), 'value1')
+      strictEqual(await db.get(key), undefined)
+    })
+
     it('get key\'s updated value when using put', async () => {
       const key = 'key1'
       const expected = 'hello2'
