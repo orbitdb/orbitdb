@@ -1,4 +1,4 @@
-import { deepStrictEqual, strictEqual, notStrictEqual } from 'assert'
+import { deepStrictEqual, strictEqual, notStrictEqual, ok } from 'assert'
 import { rimraf } from 'rimraf'
 import { copy } from 'fs-extra'
 import { KeyStore, Identities } from '../../src/index.js'
@@ -159,6 +159,32 @@ describe('KeyValue Database', function () {
 
       const actual = await db.get(key)
       strictEqual(actual, undefined)
+    })
+
+    it('returns all key/value pairs in about the time of one iteration', async () => {
+      // Replace the log reads with a fast stub, so that the test times all() alone
+      const count = 200000
+      db.log.traverse = async function * () {
+        for (let i = count - 1; i >= 0; i--) {
+          yield { hash: 'hash' + i, payload: { op: 'PUT', key: 'key' + i, value: i } }
+        }
+      }
+
+      let start = performance.now()
+      const iterated = []
+      for await (const pair of db.iterator()) {
+        iterated.push(pair)
+      }
+      const iteratorTime = performance.now() - start
+
+      start = performance.now()
+      const all = await db.all()
+      const allTime = performance.now() - start
+
+      strictEqual(all.length, count)
+      deepStrictEqual(all[0], iterated[count - 1])
+      deepStrictEqual(all[count - 1], iterated[0])
+      ok(allTime < iteratorTime * 4 + 100, `all() took ${Math.round(allTime)} ms, iterator() took ${Math.round(iteratorTime)} ms`)
     })
 
     it('returns all key/value pairs', async () => {
