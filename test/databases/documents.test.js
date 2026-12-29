@@ -98,6 +98,12 @@ describe('Documents Database', function () {
       deepStrictEqual(doc && doc.value, { _id: '1', msg: 'string id' })
     })
 
+    it('returns no document for a key that has no string form', async () => {
+      await db.put({ _id: 'hello world 1', msg: 'writing 1 to db' })
+
+      strictEqual(await db.get({ toString: 1 }), undefined)
+    })
+
     it('throws an error when putting a document with the wrong key', async () => {
       let err
       const key = 'hello world 1'
