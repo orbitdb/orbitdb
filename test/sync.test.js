@@ -1016,33 +1016,30 @@ describe('Sync protocol', function () {
       return { sync, errors, handler, changeSubscription }
     }
 
-    // Both ends of the exchange run the same steps after the stream is open
-    const sides = {
-      receiving: async (name, options) => {
-        const streams = await openStream(`/test/${name}`)
-        const harness = await createSync(name, options)
-        return { ...streams, ...harness, start: () => harness.handler(streams.local, { remotePeer: 'peer' }) }
-      },
-      dialing: async (name, options) => {
-        const streams = await openStream(`/test/${name}`)
-        const harness = await createSync(name, { ...options, dialProtocol: async () => streams.local })
-        return { ...streams, ...harness, start: () => harness.changeSubscription('peer', true) }
-      }
-    }
-
-    for (const [side, setup] of Object.entries(sides)) {
+    for (const side of ['receiving', 'dialing']) {
       it(`still sends every head when receiving fails on the ${side} side`, async () => {
-        const { local, remote, sync, errors, start } = await setup(`receive-fails-${side}`)
+        const name = `receive-fails-${side}`
+        const { local, remote } = await openStream(`/test/${name}`)
+        const { sync, errors, handler, changeSubscription } = await createSync(name, {
+          dialProtocol: async () => local
+        })
+
+        // Send malformed data before Sync starts reading, while the outgoing
+        // heads are still being read from storage.
         const received = readAll(remote)
-
         remote.send(malformedHead)
-        start()
+        if (side === 'receiving') {
+          handler(local, { remotePeer: 'peer' })
+        } else {
+          changeSubscription('peer', true)
+        }
 
+        // The receive error must not reset the remote peer's read side.
         deepStrictEqual(await received, { byteLength: headCount * headSize, error: null })
         strictEqual(errors.length, 1)
         strictEqual(sync.peers.has('peer'), false)
 
-        // Bytes that arrive after the failure are discarded, not buffered
+        // Bytes sent after the receive error must be discarded.
         remote.send(new Uint8Array(headSize))
         await remote.close()
         await waitFor(() => local.remoteWriteStatus, () => 'closed', 10)
@@ -1051,14 +1048,23 @@ describe('Sync protocol', function () {
       })
 
       it(`resets the stream when sending fails on the ${side} side`, async () => {
+        const name = `send-fails-${side}`
+        const { local, remote } = await openStream(`/test/${name}`)
         const failure = new Error('storage failed')
-        const { local, remote, sync, errors, start } = await setup(`send-fails-${side}`, {
+        const { sync, errors, handler, changeSubscription } = await createSync(name, {
+          dialProtocol: async () => local,
           get: async () => { throw failure }
         })
+
+        // The peer is waiting for heads, but storage fails before any are sent.
         const received = readAll(remote)
+        if (side === 'receiving') {
+          handler(local, { remotePeer: 'peer' })
+        } else {
+          changeSubscription('peer', true)
+        }
 
-        start()
-
+        // A reset tells the peer that its exchange is incomplete.
         strictEqual((await received).error?.name, 'StreamResetError')
         deepStrictEqual(errors, [failure])
         strictEqual(local.status, 'aborted')
@@ -1067,19 +1073,21 @@ describe('Sync protocol', function () {
     }
 
     it('resets the stream when sending fails after receiving has failed', async () => {
+      const { local, remote } = await openStream('/test/both-fail')
       let failSend
-      const { local, remote, errors, start } = await sides.receiving('both-fail', {
+      const { errors, handler } = await createSync('both-fail', {
         get: () => new Promise((resolve, reject) => { failSend = reject })
       })
       const received = readAll(remote)
 
+      // Trigger a receive error while the storage read is pending.
       remote.send(malformedHead)
-      await start()
+      await handler(local, { remotePeer: 'peer' })
       strictEqual(errors.length, 1)
       strictEqual(local.status, 'open')
 
+      // The subsequent storage failure must still reset the stream.
       failSend(new Error('storage failed'))
-
       strictEqual((await received).error?.name, 'StreamResetError')
       strictEqual(local.status, 'aborted')
       strictEqual(errors.length, 1)
