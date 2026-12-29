@@ -921,6 +921,210 @@ describe('Sync protocol', function () {
     })
   })
 
+  describe('Heads exchange stream cleanup', () => {
+    const headCount = 20
+    const headSize = 1000
+    const malformedHead = new Uint8Array([0xff])
+
+    let localIpfs, remoteIpfs
+    let cleanups
+
+    before(async () => {
+      [localIpfs, remoteIpfs] = await Promise.all([createHelia(), createHelia()])
+      await connectPeers(localIpfs, remoteIpfs)
+    })
+
+    after(async () => {
+      await localIpfs.stop()
+      await remoteIpfs.stop()
+    })
+
+    beforeEach(() => {
+      cleanups = []
+    })
+
+    afterEach(async () => {
+      for (const cleanup of cleanups.reverse()) {
+        await cleanup()
+      }
+    })
+
+    // Opens a real libp2p stream and returns both of its ends
+    const openStream = async (protocol) => {
+      const inbound = new Promise((resolve) => {
+        remoteIpfs.libp2p.handle(protocol, (stream) => resolve(stream))
+      })
+      cleanups.push(() => remoteIpfs.libp2p.unhandle(protocol))
+      const local = await localIpfs.libp2p.dialProtocol(remoteIpfs.libp2p.peerId, protocol)
+      const remote = await inbound
+      cleanups.push(() => {
+        local.abort(new Error('test ended'))
+        remote.abort(new Error('test ended'))
+      })
+      return { local, remote }
+    }
+
+    // Reads everything the remote end receives
+    const readAll = async (stream) => {
+      let byteLength = 0
+      try {
+        for await (const chunk of stream) {
+          byteLength += chunk.byteLength
+        }
+      } catch (error) {
+        return { byteLength, error }
+      }
+      return { byteLength, error: null }
+    }
+
+    // Starts Sync with a log whose heads take 5 ms each to read from storage
+    const createSync = async (logId, { dialProtocol, get } = {}) => {
+      let handler
+      const listeners = new Map()
+      const pubsub = {
+        addEventListener: (name, listener) => listeners.set(name, listener),
+        removeEventListener: (name) => listeners.delete(name),
+        subscribe: async () => {},
+        unsubscribe: async () => {}
+      }
+      const libp2p = {
+        status: 'started',
+        services: { pubsub },
+        handle: async (protocol, listener) => { handler = listener },
+        unhandle: async () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dialProtocol
+      }
+      const readHead = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return new Uint8Array(headSize)
+      }
+      const log = {
+        id: logId,
+        heads: async () => Array.from({ length: headCount }, (_, i) => ({ hash: `${i}` })),
+        storage: { get: get ?? readHead },
+        encryption: {}
+      }
+      const sync = await Sync({ ipfs: { libp2p }, log, onSynced: async () => {} })
+      cleanups.push(() => sync.stop())
+      const errors = []
+      sync.events.on('error', (error) => errors.push(error))
+      const changeSubscription = (peerId, subscribe) => listeners.get('subscription-change')({
+        detail: { peerId, subscriptions: [{ topic: logId, subscribe }] }
+      })
+      return { sync, errors, handler, changeSubscription }
+    }
+
+    for (const side of ['receiving', 'dialing']) {
+      it(`still sends every head when receiving fails on the ${side} side`, async () => {
+        const name = `receive-fails-${side}`
+        const { local, remote } = await openStream(`/test/${name}`)
+        const { sync, errors, handler, changeSubscription } = await createSync(name, {
+          dialProtocol: async () => local
+        })
+
+        // Send malformed data before Sync starts reading, while the outgoing
+        // heads are still being read from storage.
+        const received = readAll(remote)
+        remote.send(malformedHead)
+        if (side === 'receiving') {
+          handler(local, { remotePeer: 'peer' })
+        } else {
+          changeSubscription('peer', true)
+        }
+
+        // The receive error must not reset the remote peer's read side.
+        deepStrictEqual(await received, { byteLength: headCount * headSize, error: null })
+        strictEqual(errors.length, 1)
+        strictEqual(sync.peers.has('peer'), false)
+
+        // Bytes sent after the receive error must be discarded.
+        remote.send(new Uint8Array(headSize))
+        await remote.close()
+        await waitFor(() => local.remoteWriteStatus, () => 'closed', 10)
+        strictEqual(local.readBufferLength, 0)
+        strictEqual(local.status, 'closed')
+      })
+
+      it(`resets the stream when sending fails on the ${side} side`, async () => {
+        const name = `send-fails-${side}`
+        const { local, remote } = await openStream(`/test/${name}`)
+        const failure = new Error('storage failed')
+        const { sync, errors, handler, changeSubscription } = await createSync(name, {
+          dialProtocol: async () => local,
+          get: async () => { throw failure }
+        })
+
+        // The peer is waiting for heads, but storage fails before any are sent.
+        const received = readAll(remote)
+        if (side === 'receiving') {
+          handler(local, { remotePeer: 'peer' })
+        } else {
+          changeSubscription('peer', true)
+        }
+
+        // A reset tells the peer that its exchange is incomplete.
+        strictEqual((await received).error?.name, 'StreamResetError')
+        deepStrictEqual(errors, [failure])
+        strictEqual(local.status, 'aborted')
+        strictEqual(sync.peers.has('peer'), false)
+      })
+    }
+
+    it('resets the stream when sending fails after receiving has failed', async () => {
+      const { local, remote } = await openStream('/test/both-fail')
+      let failSend
+      const { errors, handler } = await createSync('both-fail', {
+        get: () => new Promise((resolve, reject) => { failSend = reject })
+      })
+      const received = readAll(remote)
+
+      // Trigger a receive error while the storage read is pending.
+      remote.send(malformedHead)
+      await handler(local, { remotePeer: 'peer' })
+      strictEqual(errors.length, 1)
+      strictEqual(local.status, 'open')
+
+      // The subsequent storage failure must still reset the stream.
+      failSend(new Error('storage failed'))
+      strictEqual((await received).error?.name, 'StreamResetError')
+      strictEqual(local.status, 'aborted')
+      strictEqual(errors.length, 1)
+    })
+
+    it('handles a dial failure before a stream exists', async () => {
+      const unhandled = []
+      const isBrowser = typeof window !== 'undefined'
+      const onUnhandled = (event) => unhandled.push(isBrowser ? event.reason : event)
+      if (isBrowser) {
+        window.addEventListener('unhandledrejection', onUnhandled)
+        cleanups.push(() => window.removeEventListener('unhandledrejection', onUnhandled))
+      } else {
+        process.on('unhandledRejection', onUnhandled)
+        cleanups.push(() => process.off('unhandledRejection', onUnhandled))
+      }
+
+      const unsupported = new Error('protocol not supported')
+      unsupported.name = 'UnsupportedProtocolError'
+      const { sync, errors, changeSubscription } = await createSync('dial-fails', {
+        dialProtocol: async () => { throw unsupported }
+      })
+      const left = new Promise((resolve) => sync.events.on('leave', resolve))
+
+      // Tasks run in order, so the second one finishes after the failed dial
+      changeSubscription('peer', true)
+      changeSubscription('peer-after', false)
+      strictEqual(await left, 'peer-after')
+      // Unhandled rejections are reported after the microtask queue is empty
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      deepStrictEqual(unhandled, [])
+      deepStrictEqual(errors, [])
+      strictEqual(sync.peers.has('peer'), false)
+    })
+  })
+
   describe('Timeouts', () => {
     let sync1, sync2
     let log1, log2
